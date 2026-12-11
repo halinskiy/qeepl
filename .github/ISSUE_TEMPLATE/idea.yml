@@ -1,0 +1,11 @@
+name: Idea
+description: Something Qeepl could do for you
+labels: [idea]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help you
+      description: What you are trying to do and where Qeepl gets in the way today.
+    validations:
+      required: true

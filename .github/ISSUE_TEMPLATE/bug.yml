@@ -1,0 +1,28 @@
+name: Bug report
+description: Something in Qeepl does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what Qeepl did instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Qeepl version
+      description: Qeepl > About Qeepl
+      placeholder: 0.4.437
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: macOS 26.2, MacBook Air M2
+  - type: textarea
+    id: more
+    attributes:
+      label: Screenshots or anything else
