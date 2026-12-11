@@ -195,6 +195,6 @@ Found a bug or missing something? [Open an issue](https://github.com/halinskiy/q
 
 ## About this repository
 
-This repository is Qeepl's public home: this page, the pictures and the issue tracker. The app's source code is not published. Downloads and updates come from [qeepl-updates](https://github.com/halinskiy/qeepl-updates/releases/latest).
+The code is here to read: `Sources/` is the app (Swift and AppKit), `qeeplctl` is the command line tool agents use, and `PtyKeep` keeps terminals alive across restarts. It is not open source: the [license](LICENSE) lets you read it on GitHub and nothing more. Licensing and the Telegram bot are left out, so this copy does not build. Downloads and updates come from [qeepl-updates](https://github.com/halinskiy/qeepl-updates/releases/latest).
 
 Copyright (C) 2026 Kostiantyn Halynskyi. All rights reserved.

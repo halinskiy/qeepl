@@ -1,0 +1,180 @@
+import AppKit
+import Darwin
+
+/// What each window costs in memory and what Qeepl itself takes (0.4.118).
+///
+/// macOS puts everything started in a terminal on the terminal app's bill:
+/// "Qeepl 8.9 GB" in Force Quit was mostly a Unity editor, Claude Code
+/// sessions and Swift builds running in its terminals, Qeepl itself held
+/// ~150 MB. So every window shows its own share in the title bar, the log
+/// keeps Qeepl's footprint every 10 minutes, and terminals nobody used for
+/// 3 hours lock themselves: the locked-idle unload (`JobWatch`) then ends
+/// their processes and keeps the way back (`TerminalPane.unload`).
+final class MemoryWatch {
+    weak var controller: CanvasViewController?
+    private var timer: Timer?
+    private var ticks = 0
+    private var busy = false
+    private var warnedSelf = false
+
+    static let interval: TimeInterval = 15
+    /// Untouched this long, a quiet terminal locks itself: View > View
+    /// Settings > Sleep Idle Windows After (0.4.202; 3 h before).
+    /// A sleeping window lets go of its agent, a GB each on the Air.
+    static var idleLockAfter: TimeInterval { SleepAfter.seconds() ?? .infinity }
+    /// ...and only if nothing came out of it for this long.
+    static let quietFor: TimeInterval = 30 * 60
+    /// Processes an idle terminal may hold and still be safe to unload: its
+    /// shell, an agent CLI that resumes, their MCP helpers. Anything else
+    /// (a Unity editor, a server, a long script) keeps the terminal alive.
+    static let unloadable: Set<String> = [
+        "zsh", "-zsh", "bash", "-bash", "sh", "fish", "login",
+        "claude", "codex", "node", "npm", "npx", "uv", "uvx", "bun",
+        "python", "python3", "Python", "qeeplctl", "caffeinate", "ssh", "tmux",
+    ]
+
+    func start() {
+        guard timer == nil else { return }
+        let t = Timer(timeInterval: Self.interval, repeats: true) { [weak self] _ in self?.tick() }
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+        tick()
+    }
+
+    // MARK: - Process table
+
+    struct Proc {
+        let pid: pid_t
+        let ppid: pid_t
+        let name: String
+        let footprint: UInt64
+    }
+
+    static func processTable() -> [pid_t: Proc] {
+        let count = proc_listallpids(nil, 0)
+        guard count > 0 else { return [:] }
+        var pids = [pid_t](repeating: 0, count: Int(count) + 64)
+        let n = pids.withUnsafeMutableBytes { proc_listallpids($0.baseAddress, Int32($0.count)) }
+        var table: [pid_t: Proc] = [:]
+        for pid in pids.prefix(Int(max(0, n))) where pid > 0 {
+            var info = proc_bsdinfo()
+            guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { continue }
+            var usage = rusage_info_v2()
+            let footprint: UInt64 = withUnsafeMutablePointer(to: &usage) { ptr in
+                ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
+                    proc_pid_rusage(pid, RUSAGE_INFO_V2, raw) == 0 ? ptr.pointee.ri_phys_footprint : 0
+                }
+            }
+            let name = withUnsafePointer(to: info.pbi_comm) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { String(cString: $0) }
+            }
+            table[pid] = Proc(pid: pid, ppid: pid_t(info.pbi_ppid), name: name, footprint: footprint)
+        }
+        return table
+    }
+
+    /// The footprint of `root` and everything under it, and their names.
+    static func tree(_ root: pid_t, table: [pid_t: Proc], children: [pid_t: [pid_t]]) -> (bytes: UInt64, names: [String]) {
+        var bytes: UInt64 = 0
+        var names: [String] = []
+        var stack = [root]
+        var seen = Set<pid_t>()
+        while let p = stack.popLast(), seen.insert(p).inserted {
+            if let proc = table[p] { bytes += proc.footprint; names.append(proc.name) }
+            stack += children[p] ?? []
+        }
+        return (bytes, names)
+    }
+
+    static func format(_ bytes: UInt64) -> String {
+        let mb = Double(bytes) / 1_048_576
+        return mb >= 1000 ? String(format: "%.1f GB", mb / 1024) : String(format: "%.0f MB", mb)
+    }
+
+    // MARK: - Tick
+
+    private struct Window {
+        let id: String
+        let title: String
+        let pid: pid_t
+    }
+
+    private func tick() {
+        guard !busy, let controller else { return }
+        ticks += 1
+        // Roots on the main thread, the process walk off it.
+        let roots: [Window] = controller.canvasWindows.compactMap { w in
+            if let t = w.contentPane as? TerminalPane, !t.isFrozen, let pid = t.shellPid { return Window(id: w.id, title: w.title, pid: pid) }
+            return nil
+        }
+        let logNow = ticks % 40 == 1   // every 10 minutes, and at start
+        busy = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let table = Self.processTable()
+            var children: [pid_t: [pid_t]] = [:]
+            for p in table.values { children[p.ppid, default: []].append(p.pid) }
+            var perWindow: [String: (bytes: UInt64, names: [String])] = [:]
+            for r in roots { perWindow[r.id] = Self.tree(r.pid, table: table, children: children) }
+            let own = table[getpid()]?.footprint ?? 0
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.busy = false
+                self.apply(perWindow, own: own, roots: roots, log: logNow)
+            }
+        }
+    }
+
+    private func apply(_ perWindow: [String: (bytes: UInt64, names: [String])], own: UInt64, roots: [Window], log: Bool) {
+        guard let controller else { return }
+        // A mirror's number comes from its own Mac (`memory` event, 0.4.150).
+        for w in controller.canvasWindows where !w.isMirror {
+            w.memoryBytes = perWindow[w.id]?.bytes
+        }
+        RemoteBridge.shared.memoryMeasured(perWindow.mapValues(\.bytes))
+        RemoteBridge.shared.loadMeasured(MacLoad.measure(agentsWorking: controller.agentsWorkingHere))
+        MainActor.assumeIsolated {
+            controller.showHostBatteries()
+            PersonRelay.tick()
+        }
+        if log {
+            let total = perWindow.values.reduce(0) { $0 + $1.bytes }
+            let top = roots.compactMap { r in perWindow[r.id].map { (r.title, $0.bytes) } }
+                .sorted { $0.1 > $1.1 }.prefix(3)
+                .map { "\"\($0.0.prefix(30))\" \(Self.format($0.1))" }.joined(separator: ", ")
+            Log.info("memory", "qeepl \(Self.format(own)), windows \(Self.format(total))\(top.isEmpty ? "" : ": " + top)")
+        }
+        // Qeepl itself past 2 GB is a leak worth a report, once a run.
+        if own > 2 << 30, !warnedSelf {
+            warnedSelf = true
+            Log.error("memory", "qeepl footprint \(Self.format(own))")
+        }
+        if ticks % 4 == 0 { lockIdleTerminals(perWindow) }
+    }
+
+    /// Terminals untouched for 3 hours, quiet, with nothing but a shell or a
+    /// resumable agent in them, lock; JobWatch unloads them 5 minutes later.
+    private func lockIdleTerminals(_ perWindow: [String: (bytes: UInt64, names: [String])]) {
+        guard let controller else { return }
+        let now = Date()
+        for w in controller.canvasWindows where w.kind == .terminal && !w.isLocked && !w.isClosing {
+            guard let pane = w.contentPane as? TerminalPane, !pane.isFrozen,
+                  controller.activeWindow !== w, !w.isLinked, let names = perWindow[w.id]?.names,
+                  Self.shouldLock(lastUsed: w.lastUsedAt, lastOutput: pane.lastOutputAt,
+                                  working: w.agentState == .working, jobs: pane.agentJobs() + pane.subagents.map(\.description), names: names, now: now)
+            else { continue }
+            controller.setLocked(w, true)
+            Log.info("window", "terminal \(w.id.prefix(8)) locked: unused for \(Int(now.timeIntervalSince(w.lastUsedAt) / 3600)) h")
+            Telemetry.shared.track("terminal_autolock", [:])
+        }
+    }
+
+    /// The idle-lock rule: untouched 3 h, quiet 30 min, no agent turn or
+    /// job running, nothing in it but a shell or a resumable agent.
+    static func shouldLock(lastUsed: Date, lastOutput: Date, working: Bool, jobs: [String],
+                           names: [String], now: Date = Date()) -> Bool {
+        now.timeIntervalSince(lastUsed) > idleLockAfter
+            && now.timeIntervalSince(lastOutput) > quietFor
+            && !working && jobs.isEmpty
+            && names.allSatisfy { unloadable.contains($0) }
+    }
+}
