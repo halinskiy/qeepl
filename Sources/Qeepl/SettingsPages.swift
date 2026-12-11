@@ -78,8 +78,8 @@ extension SettingsPanel {
                 ? macRows() + [.toggle(L("Allow Other Macs to Connect"), get: { QeeplSettings.allowRemote }, set: { QeeplSettings.allowRemote = $0 })]
                 : [.locked(L("Connect to Another Mac"), action: toPro), .locked(L("Allow Other Macs to Connect"), action: toPro)]),
             .section(L("Integrations"), pro
-                ? [botRow(), sharingRow()]
-                : [.locked(Self.botTitle, action: toPro), .locked(L("Note Sharing"), action: toPro)]),
+                ? (TelegramBot.available ? [botRow()] : []) + [sharingRow()]
+                : (TelegramBot.available ? [.locked(Self.botTitle, action: toPro)] : []) + [.locked(L("Note Sharing"), action: toPro)]),
             .section(L("Help"), [
                 .page(L("Controls")) { [weak self] in self?.push(.controls) },
             ]),
@@ -136,7 +136,7 @@ extension SettingsPanel {
             let who = license.kind == .admin ? L("Admin license") : L("Pro license")
             out.append(.text(L("%@ for %@. Updates until %@; every version built before then stays Pro.", who, license.email, day), .connected))
             // What the license opens, and right under it the way to give it back (no heading of its own).
-            out.append(.section(L("Pro opens"), ProFeature.allCases.map { SettingsRow.value(L($0.title), value: "") }))
+            out.append(.section(L("Pro opens"), ProFeature.shown.map { SettingsRow.value(L($0.title), value: "") }))
             out.append(removeLicense)
             if let proStatus { out.append(.text(proStatus, .quiet)) }
             return out
@@ -148,7 +148,7 @@ extension SettingsPanel {
         case .beta: out.append(.text(L("Pro is open to everyone while Qeepl is in beta."), .connected))
         case .pro, .admin: break   // licensed, above
         }
-        out.append(.section(L("Pro opens"), ProFeature.allCases.map { SettingsRow.value(L($0.title), value: "") }))
+        out.append(.section(L("Pro opens"), ProFeature.shown.map { SettingsRow.value(L($0.title), value: "") }))
         let buying: Bool
         switch licensing.access {
         case .free, .trial: buying = true

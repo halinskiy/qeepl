@@ -254,6 +254,8 @@ final class PaneTerminalView: TerminalView, CursorProviding {
     /// even when the keyboard went back to the terminal after the selection
     /// (29.11: a command selected there could not be copied).
     var simpleSelection: (() -> String?)?
+    /// What ⌘C puts on the clipboard for the words picked on the simple view.
+    var simpleCopy: ((String) -> String)?
     /// Reply on the card: the words picked in the simple view go into
     /// Claude's box as a quote.
     var simpleReply: (() -> Void)?
@@ -341,7 +343,7 @@ final class PaneTerminalView: TerminalView, CursorProviding {
         if let picked = simpleSelection?(), !picked.isEmpty {
             let pb = CopyTarget.pasteboard
             pb.clearContents()
-            pb.setString(picked, forType: .string)
+            pb.setString(simpleCopy?(picked) ?? picked, forType: .string)
             return
         }
         // The words held after SwiftTerm let its selection go (the "✻" line).
@@ -1054,6 +1056,10 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         simple.label = { [weak self] in String(self?.enclosingCanvasWindow?.id.prefix(8) ?? "") }
         (terminal as? PaneTerminalView)?.cleanCopy = { [weak self] raw, cols in
             CleanCopy.text(raw, cols: cols, messages: self?.claudeTranscript.map { ClaudeTranscript.messages(path: $0) } ?? [])
+        }
+        simple.copyFromFile = { [weak self] words in
+            guard let path = self?.claudeTranscript else { return nil }
+            return CleanCopy.fromTranscript(words, messages: ClaudeTranscript.messages(path: path))
         }
         layoutTerminal()
     }

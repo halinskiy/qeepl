@@ -278,10 +278,25 @@ enum ClaudeScreen {
             if rows[k].hasPrefix("❯") {
                 var text = String(rows[k].trimmingCharacters(in: .whitespaces).dropFirst()).trimmingCharacters(in: .whitespaces)
                 var j = k + 1
+                // A Reply typed into the box over ssh is "> quote", an empty
+                // line, then the words: the screen shows the empty line too,
+                // and only the quote showed until Claude's file came (11.12).
+                // An empty row goes on while an indented row of the prompt
+                // follows it; the quote keeps its own lines for `ReplyQuote`.
+                var gap = false
                 while j < spinner {
                     let line = rows[j].trimmingCharacters(in: .whitespaces)
-                    if line.isEmpty || line.hasPrefix("⎿") || rows[j].hasPrefix("❯") || !rows[j].hasPrefix(" ") { break }
-                    text += " " + line
+                    if line.isEmpty {
+                        let next = j + 1 < spinner ? rows[j + 1] : ""
+                        let more = next.trimmingCharacters(in: .whitespaces)
+                        guard text.hasPrefix(">"), next.hasPrefix(" "), !more.isEmpty, !more.hasPrefix("⎿") else { break }
+                        gap = true
+                        j += 1
+                        continue
+                    }
+                    if line.hasPrefix("⎿") || rows[j].hasPrefix("❯") || !rows[j].hasPrefix(" ") { break }
+                    text += gap ? "\n\n" + line : (line.hasPrefix(">") && text.hasPrefix(">") ? "\n" : " ") + line
+                    gap = false
                     j += 1
                 }
                 let queued = j < spinner && rows[j].trimmingCharacters(in: .whitespaces).hasPrefix("⎿")
@@ -2275,8 +2290,13 @@ final class SimpleTextView: NSTextView, CursorProviding {
         guard let words = Self.copiedWords(of: self) else { return }
         let pb = CopyTarget.pasteboard
         pb.clearContents()
-        pb.setString(words, forType: .string)
+        pb.setString(cleanWords?(words) ?? words, forType: .string)
     }
+
+    /// The passage as Claude wrote it in its file, paragraphs and lists as
+    /// typed (11.12: a list pasted into Telegram had a tab after each number
+    /// and no empty line before the next paragraph); nil keeps the words.
+    var cleanWords: ((String) -> String?)?
 
     /// The selected words, a picture's place left out; nil without a selection.
     static func copiedWords(of text: NSTextView) -> String? {
@@ -2285,6 +2305,9 @@ final class SimpleTextView: NSTextView, CursorProviding {
         guard !picked.isEmpty else { return nil }
         let out = picked.map { words.substring(with: $0) }.joined(separator: "\n")
             .replacingOccurrences(of: "\u{FFFC}", with: "")
+            // A list item's mark is "1.\t" here, for its column: one space
+            // after it, as it is typed.
+            .replacingOccurrences(of: #"(?m)^(\d+\.|•|◦)\t"#, with: "$1 ", options: .regularExpression)
         return out.isEmpty ? nil : out
     }
 
@@ -3239,6 +3262,9 @@ final class SimpleViewDriver {
     /// The Codex version here when its conversation file is found (0.4.280):
     /// a Codex screen the view cannot read is then worth an error.
     var codexVersion: () -> String? = { nil }
+    /// Words copied off the conversation, as Claude's file has them
+    /// (`CleanCopy.fromTranscript`); nil when the file does not hold them.
+    var copyFromFile: (String) -> String? = { _ in nil }
     private var unknownSince: Date?
     private var reportedUnknown = false
 
@@ -3326,6 +3352,8 @@ final class SimpleViewDriver {
             guard let self, self.isShown else { return nil }
             return SimpleTextView.copiedWords(of: self.view.conversation.text)
         }
+        (terminal as? PaneTerminalView)?.simpleCopy = { [weak self] words in self?.copyFromFile(words) ?? words }
+        text.cleanWords = { [weak self] words in self?.copyFromFile(words) }
         (terminal as? PaneTerminalView)?.simpleReply = { [weak self] in
             guard let self, self.isShown, let words = SimpleTextView.copiedWords(of: self.view.conversation.text),
                   !words.isEmpty else { return }

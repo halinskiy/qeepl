@@ -193,8 +193,18 @@ Qeepl is a native AppKit app built for arm64 and macOS 14 or later. There is no 
 
 Found a bug or missing something? [Open an issue](https://github.com/halinskiy/qeepl/issues/new/choose). Qeepl > About Qeepl shows your version; please add it, with your macOS version and what you did right before it happened.
 
-## About this repository
+## Source code
 
-The code is here to read: `Sources/` is the app (Swift and AppKit), `qeeplctl` is the command line tool agents use, and `PtyKeep` keeps terminals alive across restarts. It is not open source: the [license](LICENSE) lets you read it on GitHub and nothing more. Licensing and the Telegram bot are left out, so this copy does not build. Downloads and updates come from [qeepl-updates](https://github.com/halinskiy/qeepl-updates/releases/latest).
+Qeepl is open source under the [GNU GPL v3](LICENSE). `Sources/Qeepl` is the app (Swift and AppKit), `Sources/qeeplctl` is the command line tool agents use to work with the canvas, and `Sources/PtyKeep` keeps terminals alive across restarts.
 
-Copyright (C) 2026 Kostiantyn Halynskyi. All rights reserved.
+It builds with Swift 6.1 or later (Xcode 16.3+) on macOS 14 or later:
+
+```sh
+git clone https://github.com/halinskiy/qeepl.git
+cd qeepl
+swift build -c release
+```
+
+The Telegram bot is not part of the published source, so builds from here run without it. The signed app with automatic updates is on [Releases](https://github.com/halinskiy/qeepl-updates/releases/latest).
+
+Copyright (C) 2026 Kostiantyn Halynskyi. Licensed under the GNU General Public License v3.0.
