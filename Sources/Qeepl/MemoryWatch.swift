@@ -149,6 +149,63 @@ final class MemoryWatch {
             Log.error("memory", "qeepl footprint \(Self.format(own))")
         }
         if ticks % 4 == 0 { lockIdleTerminals(perWindow) }
+        renewTerminalWithoutAccess()
+    }
+
+    /// Terminals given a new shell in this run: once each, whatever comes of it.
+    private var renewed = Set<String>()
+    /// Why a terminal without access still waits for its new shell, as last logged.
+    private var renewWaits: [String: String] = [:]
+
+    /// A shell whose keeper's file went with an update reads no Downloads,
+    /// Desktop or Documents any more (`KeeperHome`). Once its agent rests it
+    /// gets a new shell and the agent its conversation back, one window per
+    /// tick, so a canvas full of agents does not start all at once. An agent
+    /// waiting for answers in its note keeps its shell: a resumed Claude
+    /// waits again only after its next turn, and the answer would wake nobody.
+    private func renewTerminalWithoutAccess() {
+        guard let controller, ticks > 4, !controller.isRestoring, PtyKeeper.shared.runsFromOwnCopy else { return }
+        for w in controller.canvasWindows where w.kind == .terminal && !w.isLocked && !w.isClosing && !renewed.contains(w.id) {
+            guard let pane = w.contentPane as? TerminalPane, !pane.isFrozen, let shell = pane.shellPid,
+                  KeeperHome.lostAccess(shell: shell) else { continue }
+            let wait = NoteFeed.of(w.id).isWaiting ? "its agent waits for answers in a note"
+                : Self.renewWait(program: pane.busyReason(), resume: pane.resumableCommand(), draft: pane.hasDraft,
+                                 busy: w.agentState == .working || w.agentState == .asking,
+                                 jobs: pane.agentJobs() + pane.runningSubagents().map(\.description),
+                                 typed: pane.typedAt, lastOutput: pane.lastOutputAt)
+            if let wait {
+                if renewWaits[w.id] != wait {
+                    renewWaits[w.id] = wait
+                    Log.info("window", "terminal \(w.id.prefix(8)) lost the person's folders with an update, its new shell waits: \(wait)")
+                }
+                continue
+            }
+            renewed.insert(w.id)
+            Log.info("window", "terminal \(w.id.prefix(8)) gets a new shell: macOS refuses the old one the person's folders")
+            Telemetry.shared.track("terminal_renewed", [:])
+            pane.unload()
+            pane.thaw(command: controller.resumeForThaw(w))
+            return
+        }
+    }
+
+    /// What a new shell would cut now, nil when nothing: a bare prompt, or an
+    /// agent at rest whose conversation comes back, nothing typed and unsent,
+    /// the person away from this terminal for ten minutes. An agent's MCP
+    /// servers, whatever their names, come back with it; its commands are `jobs`.
+    static func renewWait(program: String?, resume: String?, draft: Bool, busy: Bool, jobs: [String],
+                          typed: Date?, lastOutput: Date, now: Date = Date()) -> String? {
+        if busy { return "its agent works" }
+        if let job = jobs.first { return "a command runs (\(job.prefix(40)))" }
+        if draft { return "words wait in its box, or no box is in sight" }
+        if now.timeIntervalSince(typed ?? .distantPast) <= 600 { return "the person typed here lately" }
+        if now.timeIntervalSince(lastOutput) <= 20 { return "something was just printed" }
+        guard let program else { return nil }
+        switch program.lowercased() {
+        case "claude": return resume?.contains("--resume ") == true ? nil : "its conversation is not known"
+        case "codex": return resume?.contains("resume ") == true && resume?.contains("--last") == false ? nil : "its conversation is not known"
+        default: return "\(program) runs"
+        }
     }
 
     /// Terminals untouched for 3 hours, quiet, with nothing but a shell or a

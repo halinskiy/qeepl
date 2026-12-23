@@ -198,11 +198,7 @@ final class WhatsNewPill: BannerControl {
     }
 
     override func restyle() {
-        let bg = pressed ? Palette.neutral(0xE2E2E2) : hovered ? Palette.ink : Palette.neutral(0xF2F2F2)
-        layer?.backgroundColor = bg.cgColor
-        layer?.shadowOpacity = hovered ? 0.55 : 0.45
-        layer?.shadowRadius = hovered ? 10 : 7
-        layer?.shadowOffset = CGSize(width: 0, height: hovered ? -6 : -4)
+        LightPill.restyle(layer, hovered: hovered, pressed: pressed, shadow: .init(opacity: 0.45, radius: 7, y: -4))
         let scale = window?.backingScaleFactor ?? 2
         chevron.contentsScale = scale
         chevron.contentsGravity = .center
@@ -278,7 +274,8 @@ final class WhatsNewRow: BannerControl {
     }
 
     override func restyle() {
-        layer?.backgroundColor = Palette.ink.withAlphaComponent(pressed ? 0.09 : hovered ? 0.05 : 0).cgColor
+        // As a menu's row: 0.05 was hardly seen (18.12, `HoverVisibilityTests`).
+        layer?.backgroundColor = Palette.ink.withAlphaComponent(pressed ? 0.14 : hovered ? 0.09 : 0).cgColor
     }
 }
 

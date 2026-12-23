@@ -57,6 +57,9 @@ final class TitlebarView: NSView, CursorProviding {
                                 .foregroundColor: Palette.shade], range: range)
         }
         label.attributedStringValue = text
+        // The field is as wide as its words: a longer title needs a wider
+        // field, or it stays cut to the old width ("Лин…", 23.12).
+        needsLayout = true
     }
     /// Amber circle naming the Mac a mirror belongs to (or the ssh server);
     /// the name shows when the pointer opens it (0.4.168).
@@ -90,7 +93,6 @@ final class TitlebarView: NSView, CursorProviding {
     }
 
     /// The host circle's symbol: a laptop for a Mac, a server for ssh.
-    var badgeSymbol = "laptopcomputer" { didSet { hostChip.symbol = badgeSymbol } }
 
     /// The host chip's colors: amber text darkens on a light terminal (0.4.94).
     func setBadgeColors(text: NSColor, background: NSColor) {
@@ -287,8 +289,24 @@ final class TitlebarView: NSView, CursorProviding {
     private(set) var jobsChip = HeaderChip(symbol: nil, fill: Theme.jobBackground, ink: Theme.jobText)
     /// A program Qeepl started here (a restore, a wake) until it is up.
     private let startChip = HeaderChip(symbol: nil, fill: Theme.jobBackground, ink: Theme.jobText)
+    /// The guest of a shared canvas who can type here; a click ends it.
+    private(set) var guestChip = HeaderChip(symbol: "xmark", fill: Theme.jobBackground, ink: Palette.ink)
     /// Right to left.
-    private var chips: [HeaderChip] { [startChip, jobsChip, stateChip, hostChip] }
+    private var chips: [HeaderChip] { [guestChip, startChip, jobsChip, stateChip, hostChip] }
+
+    var typingGuest: (name: String, color: NSColor)? {
+        didSet {
+            guard typingGuest?.name != oldValue?.name || typingGuest?.color != oldValue?.color else { return }
+            guestChip.isHidden = typingGuest == nil
+            if let g = typingGuest {
+                let name = g.name.count > 14 ? g.name.prefix(13) + "…" : g.name[...]
+                guestChip.text = L("%@ can type", String(name))
+                guestChip.fill = g.color
+                guestChip.toolTip = L("%@ can type here from the shared canvas. Click to stop.", g.name)
+            }
+            needsLayout = true
+        }
+    }
 
     /// How the start of the terminal's program goes, and its name ("Claude"):
     /// a spinner while it starts, a question while its trust dialog waits,
@@ -323,6 +341,12 @@ final class TitlebarView: NSView, CursorProviding {
             startChip.spins = false
             startChip.symbol = "questionmark"
             startChip.text = L("%@ asks whether to trust this folder", name)
+        case .question:
+            startChip.fill = Theme.attentionBackground
+            startChip.ink = Theme.attentionText
+            startChip.spins = false
+            startChip.symbol = "questionmark"
+            startChip.text = L("%@ waits for your answer", name)
         case .stuck:
             startChip.fill = Theme.attentionBackground
             startChip.ink = Theme.attentionText
@@ -382,6 +406,9 @@ final class TitlebarView: NSView, CursorProviding {
         size.toolTip = L("Note size. Qeepl takes a note of up to %@ in one write", NoteSize.format(NoteSize.limit))
         addSubview(memory)
         addSubview(size)
+        guestChip.staysOpen = true
+        guestChip.onClick = { CanvasShare.shared.stopTyping() }
+        guestChip.showsHandCursor(when: { true })
         jobsChip.onClick = { [weak self] in self?.toggleJobsColumn() }
         jobsChip.showsHandCursor(when: { [weak self] in self?.jobsText != nil })
         for chip in chips {
@@ -537,14 +564,21 @@ final class TitlebarView: NSView, CursorProviding {
         return self
     }
 
-    /// The header's card at the pointer.
+    /// The card comes from here and the click ends here: past a nil menu
+    /// AppKit hands it on to the window, whose own card replaced this one.
+    override func rightMouseDown(with event: NSEvent) {
+        if let menu = menu(for: event) { NSMenu.popUpContextMenu(menu, with: event, for: self) }
+    }
+
+    /// The window's own card, the same as inside it (20.12: the header had
+    /// only Lock Window).
     override func menu(for event: NSEvent) -> NSMenu? {
-        guard let w = windowView, let controller = w.controller else {
+        guard let w = windowView, w.controller != nil else {
             let menu = NSMenu()
             menu.addItem(lockWindowMenuItem())
             return menu
         }
-        controller.showRowsCard([[w.lockCardItem()]], for: event)
+        w.showCard(for: event)
         return nil
     }
 

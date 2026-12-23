@@ -49,6 +49,7 @@ private var handTrackerKey: UInt8 = 0
 
 /// A view that names the cursor over a point of it (0.4.160): the canvas
 /// sets it on every move and swallows the cursor updates of what lies under.
+@MainActor
 protocol CursorProviding: AnyObject {
     func cursor(atWindowPoint point: NSPoint) -> NSCursor?
 }

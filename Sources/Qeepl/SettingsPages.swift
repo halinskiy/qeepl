@@ -11,7 +11,9 @@ extension SettingsPanel {
     func blocks(for page: SettingsPage) -> [SettingsBlock] {
         switch page {
         case .root: return rootBlocks()
+        case .wallpaper: return wallpaperBlocks()
         case .theme: return themeBlocks()
+        case .loading: return loadingBlocks()
         case .presets: return presetsBlocks()
         case .preset(let i): return presetBlocks(i)
         case .bot: return botBlocks()
@@ -41,12 +43,23 @@ extension SettingsPanel {
             .section(L("Canvas"), [
                 .segmented(L("Background"), choices: QeeplSettings.Background.allCases.map { L($0.title) },
                            get: { QeeplSettings.Background.allCases.firstIndex(of: QeeplSettings.background) ?? 0 },
-                           set: { QeeplSettings.background = QeeplSettings.Background.allCases[$0] }),
+                           set: { [weak self] in
+                               QeeplSettings.background = QeeplSettings.Background.allCases[$0]
+                               // Wallpaper comes and goes with Solid, once the click is over.
+                               DispatchQueue.main.async { self?.rebuildGround(pages: [.root]) }
+                           }),
+            ] + (QeeplSettings.background == .solid ? [
+                .page(L("Wallpaper"), value: Wallpaper.current.name, wallpaper: .current) { [weak self] in self?.push(.wallpaper) },
+            ] : []) + [
                 .slider(L("Window Gap"), range: 0...16, step: 1, format: { L("%d pt", Int($0.rounded())) },
                         get: { Double(QeeplSettings.windowGap) }, set: { QeeplSettings.windowGap = Int($0.rounded()) }),
+                .segmented(L("Docking"), choices: DockMode.allCases.map { L($0.title) },
+                           get: { DockMode.allCases.firstIndex(of: QeeplSettings.dockMode) ?? 0 },
+                           set: { QeeplSettings.dockMode = DockMode.allCases[$0] }),
                 .toggle(L("Show Tools"), get: { QeeplSettings.showTools }, set: { QeeplSettings.showTools = $0 }),
                 .toggle(L("Show Minimap"), get: { QeeplSettings.showMinimap }, set: { QeeplSettings.showMinimap = $0 }),
                 .toggle(L("Edge Glow"), get: { QeeplSettings.edgeGlow }, set: { QeeplSettings.edgeGlow = $0 }),
+                .toggle(L("Notifications"), get: { QeeplSettings.notifications }, set: { QeeplSettings.notifications = $0 }),
                 gate(L("Profile")) { .page(L("Profile"), value: profile) { [weak self] in self?.push(.profiles) } },
             ]),
             .section(L("Theme"), [
@@ -70,6 +83,14 @@ extension SettingsPanel {
                 gate(L("Simple Terminals")) {
                     .toggle(L("Simple Terminals"), get: { QeeplSettings.simpleClaude }, set: { QeeplSettings.simpleClaude = $0 })
                 },
+                .toggle(L("Loading Screen"), get: { QeeplSettings.loadingScreen }, set: { [weak self] in
+                    QeeplSettings.loadingScreen = $0
+                    // Animation comes and goes with it, once the click is over.
+                    DispatchQueue.main.async { self?.rebuildGround(pages: [.root]) }
+                }),
+            ] + (QeeplSettings.loadingScreen ? [
+                .page(L("Animation"), value: LoadingScreen.current.name, loading: .current) { [weak self] in self?.push(.loading) },
+            ] : []) + [
                 Self.hasFullDiskAccess
                     ? .page(L("Folder Access"), check: true) { [weak self] in self?.push(.folders) }
                     : .page(L("Folder Access"), value: L("Not yet")) { [weak self] in self?.push(.folders) },

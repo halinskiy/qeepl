@@ -164,7 +164,7 @@ final class CanvasWindowView: NSView {
         let dim = isLocked ? (isSearchResult ? max(0.85, lockedOpacity) : lockedOpacity)
                            : (isOfflineMirror ? (isNoteMirror ? 0.8 : 0.55) : 1)
         // The chrome dims, not the window: the chip saying why stays readable.
-        chrome.alphaValue = dim
+        chrome.alphaValue = dim < 1 ? Wallpaper.strength(dim) : 1
         let shadow = shadowStyle()
         layer?.removeAnimation(forKey: "shadowOpacity")
         layer?.shadowOpacity = shadow.opacity
@@ -175,9 +175,12 @@ final class CanvasWindowView: NSView {
             markPictureStale()
         }
         let connectionStatus = isOfflineMirror
+        // On a light ground the pale window is denser, and so are the words on it.
+        let quiet: CGFloat = Wallpaper.isLight ? 0.62 : 0.3
         statusChip.setAppearance(background: Palette.gray(connectionStatus ? 0.16 : 1,
                                                           alpha: connectionStatus ? 1 : 0.05),
-                                 text: Palette.ink.withAlphaComponent(connectionStatus ? 0.95 : 0.3))
+                                 text: Palette.ink.withAlphaComponent(connectionStatus ? 0.95 : quiet))
+        codexChip.setAppearance(background: Palette.ink.withAlphaComponent(0.05), text: Palette.ink.withAlphaComponent(quiet))
         statusChip.text = text ?? ""
         statusChip.isHidden = text == nil
         codexChip.text = "Codex"
@@ -274,8 +277,7 @@ final class CanvasWindowView: NSView {
         addSubview(codexChip)
 
         // Files dragged onto a terminal paste their paths into its input
-        // (Terminal.app style); dropping on empty canvas still opens them
-        // as windows (WorldView's own drop handling).
+        // (Terminal.app style); onto a mirror they go to the other Mac.
         if kind == .terminal || kind == .remote {
             registerForDraggedTypes([.fileURL])
         }
@@ -437,6 +439,54 @@ final class CanvasWindowView: NSView {
     var programStart: (phase: ProgramStart, program: String)? {
         get { titlebar.start }
         set { titlebar.start = newValue }
+    }
+
+    /// The guest who can type into this terminal, named in the header.
+    var typingGuest: (name: String, color: NSColor)? {
+        get { titlebar.typingGuest }
+        set { titlebar.typingGuest = newValue }
+    }
+
+    /// The terminal here is waking up: the picture over it says what is
+    /// awaited, and goes when this is nil (`LoadingWatch`; a mirror hears it
+    /// from its Mac).
+    var loading: LoadingMoment? {
+        didSet {
+            guard loading != oldValue else { return }
+            if kind == .terminal { RemoteBridge.shared.loadingChanged(self) }
+            guard let loading else { loadingView?.leave(); loadingView = nil; return }
+            // A new start after a failed card gets a new cover.
+            if let v = loadingView, v.failed, loading.failure == nil { v.leave(); loadingView = nil }
+            if let loadingView { loadingView.moment = loading }
+            // A failure is news: its card comes also after Esc and with the
+            // loading screen switched off.
+            else if loading.failure != nil || (oldValue == nil || oldValue?.failure != nil) && LoadingScreen.enabled {
+                let v = LoadingView(loading, frame: contentPane.bounds)
+                v.light = { [weak self] in
+                    (self?.contentPane as? TerminalPane)?.isLight ?? (self?.contentPane as? RemoteTerminalPane)?.isLight ?? false
+                }
+                v.onClose = { [weak self] in self?.closeRequested() }
+                loadingView = v
+                markPictureStale()
+            }
+            // Over what came meanwhile (the simple view, the prompt ticks).
+            if let v = loadingView, contentPane.subviews.last !== v { contentPane.addSubview(v, positioned: .above, relativeTo: nil) }
+        }
+    }
+    private(set) var loadingView: LoadingView?
+
+    /// Keys typed at a waking terminal show on its cover; Esc takes the cover away.
+    /// Any key puts a failed card away: the terminal is the person's (0.4.500).
+    func typedWhileLoading(_ data: ArraySlice<UInt8>) {
+        guard let v = loadingView else { return }
+        if v.failed {
+            v.leave()
+            loadingView = nil
+            loading = nil
+            (contentPane as? TerminalPane)?.forgetLoadingFailure()
+            return
+        }
+        if TerminalPane.isEscape(data), !TerminalPane.isMetaPrefix(NSApp.currentEvent) { v.leave(); loadingView = nil } else if !TerminalPane.isEscape(data) { v.type(data) }
     }
 
     var jobsText: String? {
@@ -629,7 +679,15 @@ final class CanvasWindowView: NSView {
     func applyProgramStatus(state: String, kind: String?, message: String?) {
         switch state {
         case "working":
-            applyAgent(.working)
+            // Claude goes on saying "working" after its turn while a command
+            // it left running lives ("1 shell still running"): a watcher of a
+            // note kept a window's dots running for hours (19.12). The command
+            // has its own chip; the turn is over.
+            if Self.onlyCommandsLeft(message) {
+                if hookState == .working { applyAgent(.done) }
+            } else {
+                applyAgent(.working)
+            }
         case "blocked":
             let text: String
             switch kind {
@@ -659,6 +717,16 @@ final class CanvasWindowView: NSView {
         default:
             break
         }
+    }
+
+    /// "1 shell still running", "2 shells still running", "1 monitor still
+    /// running": nothing but commands is left of Claude's turn. Its agents and
+    /// workflows work on for it and are not meant here.
+    static func onlyCommandsLeft(_ message: String?) -> Bool {
+        let tail = " still running"
+        guard let message, message.hasSuffix(tail) else { return false }
+        let left = message.dropLast(tail.count).replacingOccurrences(of: " and ", with: ", ").components(separatedBy: ", ")
+        return left.allSatisfy { $0.range(of: #"^\d+ (.* )?(shell|monitor)s?$"#, options: .regularExpression) != nil }
     }
 
     /// Claude or Codex still runs in this terminal (a mirror: as its host said).
@@ -698,6 +766,24 @@ final class CanvasWindowView: NSView {
         if let t = contentPane as? TerminalPane, t.isStreaming { return .working }
         if let m = contentPane as? RemoteTerminalPane, m.isStreaming { return .working }
         return .idle
+    }
+
+    /// `agentState` without the guess by output: what the agent itself said,
+    /// by its hooks or in its output. The other Mac gets this one (19.12).
+    var toldAgentState: AgentState {
+        hookDriven || attention != nil ? agentState : .idle
+    }
+
+    /// A mirror made from its host's snapshot takes what the agent there does
+    /// now. Only what the agent said counts (`hooked`): a host before 0.4.466
+    /// sent its guess by output too, and a Mac just woken redraws every
+    /// terminal, so its idle agents came here as working, with no event ever
+    /// to end it (19.12). Done is not raised again: the person may have seen
+    /// it before the reconnect.
+    func takeHostAgent(_ info: [String: Any]) {
+        guard info["hooked"] as? Bool == true, let raw = info["agent"] as? String, let state = AgentState(rawValue: raw),
+              state == .working || state == .asking else { return }
+        applyAgent(state)
     }
 
     /// Repaints a note window's chrome when its card color changes: the
@@ -779,6 +865,8 @@ final class CanvasWindowView: NSView {
             guard isOfflineMirror != oldValue else { return }
             if isOfflineMirror {
                 mirrorUnavailableSince = mirrorUnavailableSince ?? Date()
+                // Nobody would tell it that the program is up.
+                loading = nil
             } else {
                 mirrorUnavailableSince = nil
                 mirrorLoading = false
@@ -943,12 +1031,16 @@ final class CanvasWindowView: NSView {
     /// the overlap check waits until such a drag goes quiet (0.4.140).
     var remoteMovedAt: Date?
 
+    var isBeingMoved: Bool { if case .move = dragMode { return true } else { return false } }
+
     func beginMove(with event: NSEvent) {
         guard let superview else { return }
+        lastDragPoint = nil
         let p = superview.convert(event.locationInWindow, from: nil)
         dragMode = .move(grab: NSPoint(x: p.x - frame.minX, y: p.y - frame.minY), start: frame)
         controller?.beginGroupDrag(self)
         controller?.liftWindowForDrag(self)
+        controller?.watchDrag(self)
         setDragShadow(lifted: true)
         NSCursor.closedHand.set()
     }
@@ -1001,6 +1093,7 @@ final class CanvasWindowView: NSView {
         if !edges.isEmpty {
             dragMode = .resize(edges: edges, anchor: frame)
             controller?.beginLayoutStep()
+            controller?.watchDrag(self)
         } else {
             beginMove(with: event)
         }
@@ -1013,6 +1106,7 @@ final class CanvasWindowView: NSView {
         if !edges.isEmpty {
             dragMode = .resize(edges: edges, anchor: frame)
             controller?.beginLayoutStep()
+            controller?.watchDrag(self)
             return
         }
         // Select tool: the whole window is a drag handle, Figma-style.
@@ -1020,8 +1114,19 @@ final class CanvasWindowView: NSView {
             beginMove(with: event)
             return
         }
-        super.mouseDown(with: event)
+        // Nothing in the window took the press (an empty part of its
+        // content). It stops here: passed on, the canvas took it as a press
+        // on itself, put the keyboard away and went along with the mouse.
     }
+
+    /// The same for the right button: the canvas's card came up over a
+    /// terminal with an empty conversation, and there was no way to lock it
+    /// (14.12). The card of what the window holds instead.
+    override func rightMouseDown(with event: NSEvent) {
+        showCard(for: event)
+    }
+
+    override func rightMouseUp(with event: NSEvent) {}
 
     override func mouseDragged(with event: NSEvent) {
         guard superview != nil else { return }
@@ -1034,7 +1139,7 @@ final class CanvasWindowView: NSView {
         case .resize(let edges, let anchor):
             resizeDrag(to: event, edges: edges, anchor: anchor)
         case nil:
-            super.mouseDragged(with: event)
+            break
         }
     }
 
@@ -1045,6 +1150,18 @@ final class CanvasWindowView: NSView {
     func followPointerAfterPan() {
         guard case .move(let grab, let start) = dragMode, let p = lastDragPoint else { return }
         carry(to: p, grab: grab, start: start)
+    }
+
+    /// When the drop may be planned again for its preview: at most a fifth
+    /// of the time goes into it, however slow the Mac is.
+    private var nextPreviewAt: CFTimeInterval = 0
+
+    private func previewDrop(from start: NSRect) {
+        let began = CACurrentMediaTime()
+        guard began >= nextPreviewAt else { return }
+        controller?.showGridFeedback(for: self, own: start, resizing: false)
+        let end = CACurrentMediaTime()
+        nextPreviewAt = end - began > 0.004 ? end + (end - began) * 4 : 0
     }
 
     private func carry(to windowPoint: NSPoint, grab: NSPoint, start: NSRect) {
@@ -1063,7 +1180,7 @@ final class CanvasWindowView: NSView {
             } else if delta != .zero {
                 controller?.moveDragGroup(by: delta)
             }
-            controller?.showGridFeedback(for: self, own: start, resizing: false)
+            previewDrop(from: start)
             // No windowMetadataChanged here: one closure + debounce re-arm
             // per drag frame bought nothing: mouseUp saves the final frame.
         }
@@ -1120,12 +1237,29 @@ final class CanvasWindowView: NSView {
         controller?.dragFinished()
     }
 
+    /// The drag ends with every window where it was taken: Esc, or a
+    /// mouse-up that never came.
+    func putBackDrag() {
+        guard dragMode != nil else { return }
+        if case .move = dragMode { setDragShadow(lifted: false) }
+        dragMode = nil
+        controller?.putBackWindows(of: self)
+        controller?.clearGridFeedback()
+        controller?.windowMetadataChanged()
+        controller?.dragFinished()
+    }
+
     override func mouseUp(with event: NSEvent) {
         if case .move = dragMode { setDragShadow(lifted: false) }
         if let mode = dragMode {
             dragMode = nil
             switch mode {
-            case .move(_, let start): controller?.settleDrag(self, from: start)
+            case .move(_, let start):
+                // Pressed and let go in place: a click, not a drag of the group.
+                if lastDragPoint == nil, isSelected, event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift]) {
+                    controller?.endSelection(clicked: self)
+                }
+                controller?.settleDrag(self, from: start)
             case .resize: controller?.settleResize(self)
             }
             controller?.clearGridFeedback()
@@ -1213,9 +1347,8 @@ final class CanvasWindowView: NSView {
         controller?.closeWindowInteractively(self)
     }
 
-    /// Resize grips beat the content: browser and note panes reach the very
-    /// edge of the window, and without this the WKWebView or NSTextView
-    /// swallowed the mouse there: PDFs and notes could not be resized.
+    /// Resize grips beat the content: a note reaches the very edge of the
+    /// window, and without this its NSTextView swallowed the mouse there.
     /// A point just outside this window that belongs to its edge (0.4.156).
     private func takesOuterGrip(_ local: NSPoint) -> Bool {
         guard !bounds.contains(local), let superview else { return false }

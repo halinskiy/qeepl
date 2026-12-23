@@ -175,6 +175,8 @@ enum Palette {
     static var secondarySoft: NSColor { ColorTheme.current.secondarySoft.dark }
     static func secondarySoft(light: Bool) -> NSColor { ColorTheme.current.secondarySoft.on(light: light) }
     static func selection(light: Bool) -> NSColor { ColorTheme.current.selection.on(light: light) }
+    /// Behind the words a reply quotes, while it is open: the main hue, not a selection's.
+    static func quoted(light: Bool) -> NSColor { primary(light: light).withAlphaComponent(light ? 0.3 : 0.34) }
 
     // MARK: Status (the same in every theme)
 
@@ -187,6 +189,12 @@ enum Palette {
     static let attentionText = NSColor(hex: 0xFFEDEA)
     /// Failed, not done, error toasts, danger rows.
     static let error = ColorPair(NSColor(hex: 0xFF453A), light: NSColor(hex: 0xD70015))
+    /// The pale fills of the pixel toast (0.4.499): pale enough that its near-black words read
+    /// on them. Done; failed; a notice (undocked, moved); a copy under way.
+    static let toastSuccess = NSColor(hex: 0xA7D7A0)
+    static let toastError = NSColor(hex: 0xF4A9A3)
+    static let toastInfo = NSColor(hex: 0xC9D3E0)
+    static let toastProgress = NSColor(hex: 0xE4E4E8)
     /// A turn the person stopped with Esc: "Interrupted" and its ✻ in the simple view. Red in every theme,
     /// it reads as an error.
     static let interrupted = NSColor(hex: 0xE86862)
@@ -194,6 +202,18 @@ enum Palette {
     static let warning = NSColor(hex: 0xFF9F43)
     /// The yellow half of warnings (a note past half its size).
     static let caution = NSColor(hex: 0xF5C542)
+    /// How much is used up, in the line under Claude's box: the conversation ("ctx 63%") and the subscription's
+    /// limits ("5h 63%", "wk 63%"). Nil (quiet) to half, then from yellow through orange to red. All the way red at
+    /// 85 %, about where Claude starts to compact by itself.
+    static func usageInk(_ percent: Int) -> ColorPair? {
+        guard percent >= 50 else { return nil }
+        let t = CGFloat(min(percent, 85) - 50) / 35 * 2
+        func at(_ yellow: NSColor, _ orange: NSColor, _ red: NSColor) -> NSColor {
+            t <= 1 ? mix(orange, over: yellow, t) : mix(red, over: orange, t - 1)
+        }
+        return ColorPair(at(caution, warning, errorSoft),
+                         light: at(NSColor(hex: 0x8F6A00), NSColor(hex: 0xB25A00), error.light))
+    }
     /// The yellow behind letters that match a window search.
     static let searchMatch = NSColor(srgbRed: 1, green: 0.82, blue: 0.24, alpha: 1)
     /// The coral flash of a dock that holds a window's size.
@@ -222,6 +242,10 @@ enum Palette {
     static let minimapDone = minimapWaiting
 
     // MARK: Neutrals
+
+    /// Pointers of a shared canvas's guests, white words on each; the page
+    /// (`share-worker`, COLORS) keeps the same list in the same order.
+    static let guests: [NSColor] = [0xC2410C, 0x1D4ED8, 0x047857, 0xA21CAF, 0xB91C1C, 0x4338CA, 0x0F766E, 0x9D174D].map { NSColor(hex: $0) }
 
     /// White: text, icons and lines on dark surfaces, always with the strength the element needs.
     static let ink = NSColor(white: 1, alpha: 1)
@@ -291,7 +315,24 @@ enum TerminalThemeColors {
         return CGFloat(max(0, min(1, t)))
     }
 
+    static func bytes(_ c: NSColor) -> (UInt8, UInt8, UInt8) {
+        let s = c.usingColorSpace(.sRGB) ?? c
+        func byte(_ x: CGFloat) -> UInt8 { UInt8(max(0, min(255, (x * 255).rounded()))) }
+        return (byte(s.redComponent), byte(s.greenComponent), byte(s.blueComponent))
+    }
+
+    private static func key(_ r: UInt8, _ g: UInt8, _ b: UInt8) -> Int { Int(r) << 16 | Int(g) << 8 | Int(b) }
+
+    /// The status line always comes with the dark face of `usageInk`: a light terminal, here or on the other
+    /// Mac, takes the light one as the cells are written.
+    private static let usageLight: [Int: (UInt8, UInt8, UInt8)] = (50...85).reduce(into: [:]) { all, percent in
+        guard let ink = Palette.usageInk(percent) else { return }
+        let d = bytes(ink.dark)
+        all[key(d.0, d.1, d.2)] = bytes(ink.light)
+    }
+
     static func map(_ r: UInt8, _ g: UInt8, _ b: UInt8, light: Bool = false) -> (UInt8, UInt8, UInt8)? {
+        if light, let ink = usageLight[key(r, g, b)] { return ink }
         guard let ends = light ? ends.light : ends.dark else { return nil }
         // The wave lights the theme's color up; the long thinking keeps it as it is.
         let k: CGFloat

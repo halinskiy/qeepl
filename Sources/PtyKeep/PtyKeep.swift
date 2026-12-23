@@ -23,11 +23,15 @@ import Foundation
 /// quitting that Dock icon terminates them all. That once ended four
 /// agents in one second. A shell the keeper starts belongs to the keeper's own
 /// launchd job, so no Qeepl ever owns a terminal.
+///
+/// Protocol 3 (0.4.445) says the same on the wire. Its keeper runs from its
+/// own copy of Qeepl (`KeeperHome`), so the new name makes a new Qeepl take
+/// the shells over from a keeper whose file an update has deleted.
 public enum PtyKeep {
-    public static let version = 2
-    public static let socketName = "pty-keeper-2.sock"
+    public static let version = 3
+    public static let socketName = "pty-keeper-3.sock"
     /// Keepers of earlier builds: a new Qeepl takes their shells over once.
-    public static let legacySocketNames = ["pty-keeper.sock"]
+    public static let legacySocketNames = ["pty-keeper.sock", "pty-keeper-2.sock"]
     /// No terminal held for this long: the keeper leaves (Qeepl starts it again).
     public static let idleExit: TimeInterval = 600
 

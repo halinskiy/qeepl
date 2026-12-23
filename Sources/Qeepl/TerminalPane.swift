@@ -262,23 +262,17 @@ final class PaneTerminalView: TerminalView, CursorProviding {
 
     /// Cut, Copy, Paste and Select All at the top of the right-click card
     /// (29.11): Cut only for words selected in Claude's box, Copy only with a selection.
-    /// The link under the last right click in the simple view.
+    /// The link under the last right click, in the simple view or in the terminal itself.
     var rightClickedLink: URL?
+    /// The right click came through the simple view: what stands under it in
+    /// the terminal is not what the person sees there.
+    var rightClickFromAbove = false
 
     func editCardItems() -> [CardItem] {
         var items: [CardItem] = []
         if let link = rightClickedLink {
             rightClickedLink = nil
-            items.append(CardItem(title: L("Copy Link"), symbol: "doc.on.doc") { CopyTarget.copyLink(link) })
-            items.append(CardItem(title: L("Open Link"), symbol: "arrow.up.forward.square") {
-                NSWorkspace.shared.open(link)
-            })
-            // A path to a file here: its folder in Finder with the file chosen (10.12).
-            if link.isFileURL {
-                items.append(CardItem(title: L("Show in Finder"), symbol: "folder") {
-                    NSWorkspace.shared.activateFileViewerSelecting([link])
-                })
-            }
+            items += LinkCard.rows(link)
         }
         let pickedWords = (simpleSelection?()).map { !$0.isEmpty } == true
         if pickedWords, let reply = simpleReply {
@@ -341,29 +335,23 @@ final class PaneTerminalView: TerminalView, CursorProviding {
 
     override func copy(_ sender: Any) {
         if let picked = simpleSelection?(), !picked.isEmpty {
-            let pb = CopyTarget.pasteboard
-            pb.clearContents()
-            pb.setString(simpleCopy?(picked) ?? picked, forType: .string)
+            CopyTarget.put(simpleCopy?(picked) ?? picked)
             return
         }
         // The words held after SwiftTerm let its selection go (the "✻" line).
         if !selectionActive, let held = heldWords {
-            let pb = CopyTarget.pasteboard
-            pb.clearContents()
-            pb.setString(held, forType: .string)
+            CopyTarget.put(held)
             return
         }
-        guard let raw = getSelection(), !raw.isEmpty, let cleanCopy else { return super.copy(sender) }
-        let pb = CopyTarget.pasteboard
-        pb.clearContents()
-        pb.setString(cleanCopy(raw, terminalDimensions.cols), forType: .string)
+        guard let raw = getSelection(), !raw.isEmpty else { return }
+        CopyTarget.put(cleanCopy?(raw, terminalDimensions.cols) ?? raw)
     }
 
     override func mouseUp(with event: NSEvent) {
         beforePointerInput?()
         super.mouseUp(with: event)
         let end = convert(event.locationInWindow, from: nil)
-        holdSelection(from: pressedAt, to: end)
+        holdSelection()
         // Option and a click without a drag on the words in Claude's box move
         // its cursor there, as in Terminal (30.11). A plain click does not:
         // a click to come back to the window moved the cursor unnoticed.
@@ -391,7 +379,7 @@ final class PaneTerminalView: TerminalView, CursorProviding {
     /// selected there vanished at once. The words picked and their cells are
     /// kept here: ⌘C copies them and `HeldSelectionView` keeps them lit until
     /// the next press, key or scroll.
-    private(set) var heldSelection: (text: String, from: (row: Int, col: Int), to: (row: Int, col: Int), viewport: Int)?
+    private(set) var heldSelection: (text: String, cells: [(row: Int, columns: Range<Int>)], viewport: Int)?
     private var pressedAt: NSPoint?
     private lazy var heldView: HeldSelectionView = {
         let v = HeldSelectionView()
@@ -408,20 +396,17 @@ final class PaneTerminalView: TerminalView, CursorProviding {
         return (row, col)
     }
 
-    func holdSelection(from start: NSPoint?, to end: NSPoint) {
-        guard selectionActive, let picked = getSelection(), !picked.isEmpty, let start else { return dropHeldSelection() }
-        var a = cellAt(start), b = cellAt(end)
-        if (b.row, b.col) < (a.row, a.col) { swap(&a, &b) }
-        // A press without a drag (double click, a word): only the text is kept.
-        let dragged = a.row != b.row || a.col != b.col
-        heldSelection = (picked, a, b, terminalStateSnapshot().viewportRow)
+    func holdSelection() {
+        // The cells SwiftTerm picked, whole words after a double click: from
+        // the press to the release they cut the first and the last one.
+        guard let cells = selectedCells, let picked = getSelection(), !picked.isEmpty else { return dropHeldSelection() }
+        heldSelection = (picked, cells, terminalStateSnapshot().viewportRow)
         heldView.frame = bounds
-        heldView.isHidden = !dragged
+        heldView.isHidden = false
         heldView.needsDisplay = true
         // SwiftTerm lets its highlight go at the next redraw of those cells:
         // the held one shows from then on.
         heldTimer?.invalidate()
-        guard dragged else { return }
         var shownByTerminal = true
         let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -440,7 +425,36 @@ final class PaneTerminalView: TerminalView, CursorProviding {
         heldSelection = nil
         heldTimer?.invalidate()
         heldTimer = nil
-        if heldView.superview != nil { heldView.isHidden = true }
+        if heldView.superview != nil { heldView.isHidden = litCells.isEmpty }
+    }
+
+    /// The link whose card is open, lit as if selected.
+    private(set) var litCells: [(row: Int, columns: Range<Int>)] = [] {
+        didSet {
+            heldView.frame = bounds
+            heldView.isHidden = litCells.isEmpty && heldSelection == nil
+            heldView.needsDisplay = true
+        }
+    }
+
+    /// The link of the terminal's own text under a right click: an address, or a path to a file here.
+    private func linkUnder(_ event: NSEvent) -> (url: URL, cells: [(row: Int, columns: Range<Int>)])? {
+        let cell = cellAt(convert(event.locationInWindow, from: nil))
+        guard let hit = linkCells(row: cell.row, col: cell.col), let url = LinkCard.url(ofTerminal: hit.link) else { return nil }
+        return (url, hit.cells)
+    }
+
+    private func openCard(for event: NSEvent) -> Bool {
+        guard let cardRows, let controller = enclosingCanvasWindow?.controller else { return false }
+        let link = rightClickFromAbove ? nil : linkUnder(event)
+        rightClickFromAbove = false
+        if let link { rightClickedLink = link.url }
+        let card = controller.showRowsCard(cardRows(), for: event)
+        if let link {
+            litCells = link.cells
+            card.onClose = { [weak self] in self?.litCells = [] }
+        }
+        return true
     }
 
     /// The held words while SwiftTerm still shows its own selection, or after it dropped it.
@@ -486,18 +500,11 @@ final class PaneTerminalView: TerminalView, CursorProviding {
     var cardRows: (() -> [[CardItem]])?
 
     override func menu(for event: NSEvent) -> NSMenu? {
-        if let cardRows, let controller = enclosingCanvasWindow?.controller {
-            controller.showRowsCard(cardRows(), for: event)
-            return nil
-        }
-        return super.menu(for: event)
+        return openCard(for: event) ? nil : super.menu(for: event)
     }
 
     override func rightMouseDown(with event: NSEvent) {
-        if let cardRows, let controller = enclosingCanvasWindow?.controller {
-            controller.showRowsCard(cardRows(), for: event)
-            return
-        }
+        if openCard(for: event) { return }
         if let menu {
             NSMenu.popUpContextMenu(menu, with: event, for: self)
         } else {
@@ -606,6 +613,11 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     private var remoteAgentPID: pid_t?
     /// The copy of Claude's file from the server of this ssh terminal (10.12).
     private(set) var remoteTalk: RemoteTalk?
+    /// A Claude runs on the server this terminal's ssh is connected to, in a
+    /// session of Qeepl's: a note docks to it like to a Claude here.
+    private(set) var serverClaude = false
+    /// For tests: a server with Claude on it without one.
+    func pretendServerClaude() { serverClaude = true }
     /// The program that last reported its state through OSC 7501, lowercased.
     private var programStatusApp: String?
 
@@ -649,7 +661,8 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         // The Claude it brings back is this terminal's agent until the person
         // ends it, even if it does not come up this time.
         if let command, Self.claudeCommand(command) != nil { lastAgentCommand = (command, Date()) }
-        if let command, command.contains(SSHSession.marker) { managedSSH = (command, nil) }
+        if let command, command.contains(SSHSession.marker) { managedSSH = ManagedSSH(command: command, mark: totalOutput, floor: totalOutput) }
+        if let command { watchLoading(command) }
         // A Claude started again by Qeepl answers its folder trust dialog (0.4.186).
         if let command, Self.claudeCommand(command) != nil { watchTrustDialog() }
         // A Codex shows its start in the header too.
@@ -702,6 +715,41 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         }
     }
 
+    /// What a waking terminal shows over itself until its program is up (0.4.477).
+    private var loadingWatch: LoadingWatch?
+    private(set) var loading: LoadingMoment? {
+        didSet { if loading != oldValue { enclosingCanvasWindow?.loading = loading } }
+    }
+
+    private func watchLoading(_ command: String) {
+        loadingWatch?.stop()
+        loadingWatch = nil
+        let program: String
+        if command.contains(SSHSession.marker) || command.hasPrefix("ssh ") || command.hasPrefix("'ssh'") { program = "ssh" }
+        else if Self.claudeCommand(command) != nil { program = "Claude" }
+        else if Self.isCodexCommand(command) { program = "Codex" }
+        else { return }
+        loadingWatch = LoadingWatch(
+            program: program,
+            running: { [weak self] in
+                guard let pid = self?.shellPid, let child = Self.program(of: pid) else { return false }
+                return program == "ssh" ? Self.processName(of: child) == "ssh" : Self.isStarting(program, comm: child.comm)
+            },
+            output: { [weak self] in self?.totalOutput ?? 0 },
+            screen: { [weak self] in
+                guard let t = self?.terminal else { return "" }
+                return t.visibleRowsText(0..<max(0, t.terminalDimensions.rows)).joined(separator: "\n")
+            },
+            frozen: { [weak self] in self?.isFrozen ?? true },
+            gone: { Self.resumedID(command) != nil && Self.resumedTranscript(command) == nil },
+            report: { [weak self] in self?.loading = $0 })
+    }
+
+    /// The person put the failed card away (a key on it): a later failure shows again.
+    func forgetLoadingFailure() {
+        if loading?.failure != nil { loading = nil }
+    }
+
     /// How the program Qeepl started here is getting on, until it is up.
     var programStart: (phase: ProgramStart, program: String)? {
         didSet { enclosingCanvasWindow?.programStart = programStart }
@@ -717,8 +765,30 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// after the connection drops (a sleeping Mac, Wi-Fi, a restart before
     /// the network is up) until the person ends it: tmux prints `[exited]`
     /// or `[detached`, ssh `Connection to <host> closed.`, or the shell runs
-    /// something else. `mark` = totalOutput when it was last seen alive.
-    private var managedSSH: (command: String, mark: UInt64?)?
+    /// something else.
+    private var managedSSH: ManagedSSH?
+    struct ManagedSSH {
+        var command: String
+        /// `totalOutput` when it was last seen alive, and when that was.
+        var mark: UInt64
+        /// Nothing before this belongs to it: the history of an earlier run
+        /// can end in an old goodbye.
+        var floor: UInt64
+        var seenAt = Date()
+    }
+
+    private func sshSeenAlive(_ command: String) {
+        managedSSH = ManagedSSH(command: command, mark: totalOutput,
+                                floor: managedSSH.flatMap { $0.command == command ? $0.floor : nil } ?? totalOutput)
+    }
+
+    /// The person typed in this terminal around the end of its ssh or since:
+    /// only then can the end be theirs. A quit from the Dock ended ssh with a
+    /// signal, it said "Connection to … closed." as after an exit, and the
+    /// window came back as a bare shell (0.4.450).
+    private func personTyped(around m: ManagedSSH) -> Bool {
+        typedAt.map { $0 > m.seenAt.addingTimeInterval(-15) } ?? false
+    }
     /// The persistent ssh is gone and is being started again (0.4.150):
     /// since when, attempts so far, the next one, output count at the last.
     private(set) var sshDrop: (at: Date, attempts: Int, next: Date, sentAt: UInt64?)?
@@ -733,8 +803,9 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         guard !isFrozen, process.running, let pid = shellPid, let m = managedSSH else { sshDrop = nil; return false }
         if let child = Self.program(of: pid) {
             guard Self.processName(of: child) == "ssh" else {
-                // The person runs something else in this shell now.
-                managedSSH = nil; sshDrop = nil
+                // The person runs something else in this shell now. Without
+                // them it is the prompt's own helper (git, an env manager).
+                if personTyped(around: m) { managedSSH = nil; sshDrop = nil }
                 return false
             }
             if let d = sshDrop, let sent = d.sentAt {
@@ -744,7 +815,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
                     sshDrop = nil
                 }
             }
-            if sshDrop == nil { managedSSH = (m.command, totalOutput) }
+            if sshDrop == nil { sshSeenAlive(m.command) }
             return false
         }
         // A restore or wake types the ssh itself; give it time to start.
@@ -756,7 +827,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         guard networkUp, now >= d.next, d.attempts < Self.reconnectAttempts else { return false }
         // Ctrl-U first: keys pressed while ssh was dying may sit in the line.
         send(text: "\u{15}" + command + "\n")
-        managedSSH = (command, totalOutput)
+        sshSeenAlive(command)
         d.sentAt = totalOutput
         d.next = now.addingTimeInterval(Self.reconnectDelays[min(d.attempts, Self.reconnectDelays.count - 1)])
         d.attempts += 1
@@ -777,9 +848,22 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
               chunk.range(of: Data(Self.codexUpdatedLine)) != nil,
               // Said by Codex itself, not a file someone printed.
               runsCodex || knownAgentKind == "codex" else { return }
-        let command = lastAgentCommand.map(\.command).flatMap { Self.isCodexCommand($0) ? $0 : nil } ?? "codex"
-        codexUpdated = (command, Date())
+        let saved = lastAgentCommand.map(\.command).flatMap { Self.isCodexCommand($0) ? $0 : nil }
+        let argv = shellPid.flatMap { Self.program(of: $0) }.flatMap { Self.processLaunchInfo(pid: $0.pid)?.argv }
+        codexUpdated = (Self.commandAfterCodexUpdate(saved: saved, argv: argv), Date())
         Log.info("terminal", "\(windowID?.prefix(8) ?? "?") Codex updated itself, starting it again")
+    }
+
+    /// What starts Codex again after its own update. A save names a Codex
+    /// with no known conversation "codex resume --last" (a fresh `codex`
+    /// too): typed after the update it opened the newest conversation of
+    /// the folder, someone else's (23.12, Lota Helper in a new Codex). Only
+    /// a Codex the person started with `resume` resumes again.
+    static func commandAfterCodexUpdate(saved: String?, argv: [String]?) -> String {
+        guard let saved else { return "codex" }
+        let guess = " resume --last"
+        guard saved.hasSuffix(guess), argv?.contains("resume") != true else { return saved }
+        return String(saved.dropLast(guess.count))
     }
 
     /// Every 2 s (`JobWatch`): once the shell is back at its prompt after
@@ -808,7 +892,8 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     }
 
     /// Words that say the person ended the remote session (not the network).
-    static func sshEndedByPerson(_ output: Data) -> Bool {
+    /// `typed`: they typed here about then; ssh's goodbye alone proves nothing.
+    static func sshEndedByPerson(_ output: Data, typed: Bool = true) -> Bool {
         var text = String(decoding: output, as: UTF8.self)
         text = text.replacingOccurrences(of: "\u{1b}\\[[0-9;?]*[ -/]*[@-~]", with: "", options: .regularExpression)
         let network = ["closed by remote host", "Broken pipe", "timed out", "Connection reset", "Read from remote host",
@@ -823,7 +908,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         if let tmux = last(["[exited]", "[detached", "[server exited]"]) { return net.map { $0 < tmux } ?? true }
         // A server without tmux: ssh's own goodbye, and no network trouble at
         // all. ssh prints "Connection to … closed." after a reset by peer too.
-        guard text.range(of: "Connection to [^ \\r\\n]+ closed\\.", options: .regularExpression) != nil else { return false }
+        guard typed, text.range(of: "Connection to [^ \\r\\n]+ closed\\.", options: .regularExpression) != nil else { return false }
         return net == nil
     }
 
@@ -883,7 +968,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         // "restored" marker are new and get appended on the next save.
         savedOutput = totalOutput - UInt64(reset.utf8.count)
         scrollbackDirty = true
-        if let m = managedSSH, m.mark == nil { managedSSH = (m.command, totalOutput) }
+        if let m = managedSSH { managedSSH = ManagedSSH(command: m.command, mark: totalOutput, floor: totalOutput) }
     }
 
     private var replaying = false
@@ -974,7 +1059,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
             var rows: [[CardItem]] = []
             if let t = terminal as? PaneTerminalView { rows.append(t.editCardItems()) }
             rows.append(TerminalPane.fontCardItems { $0.applyLocally() })
-            if let w = self?.enclosingCanvasWindow { rows.append([w.lockCardItem()]) }
+            if let w = self?.enclosingCanvasWindow { rows.append(w.windowCardItems()) }
             return rows
         }
         NotificationCenter.default.addObserver(self, selector: #selector(fontChanged),
@@ -998,16 +1083,23 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         simple = SimpleViewDriver(terminal: terminal, marks: promptMarks, in: self)
         simple.enabled = { [weak self] in self?.showsSimple ?? false }
         simple.view.folder = { [weak self] in self?.resumableChildCwd() ?? self?.currentWorkingDirectory() }
+        // Claude on a server: its full paths are files there.
+        simple.view.remoteWindow = { [weak self] in
+            guard let w = self?.enclosingCanvasWindow, w.sshHost != nil else { return nil }
+            return w.id
+        }
         simple.agentQuit = { [weak self] in self?.shellOwnsForeground ?? false }
         simple.starting = { [weak self] in
-            guard let start = self?.programStart, start.phase == .starting else { return nil }
+            guard let self, !self.isFrozen, let start = self.programStart, start.phase == .starting else { return nil }
             return start.program
         }
         simple.stamp = { [weak self] in
             guard let self, let path = self.conversationPath() else { return "" }
             let changed = FileChanges.shared.revision(of: path).map { "r\($0)" }
                 ?? "s\(((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.uint64Value ?? 0)"
-            return "\(self.totalOutput)|\(changed)|\(self.enclosingCanvasWindow?.agentState ?? .idle)|\(path)"
+            // Its agents at work are listed under the conversation (12.12).
+            let agents = self.subagents.map { $0.id + $0.description }.joined(separator: ",")
+            return "\(self.totalOutput)|\(changed)|\(self.enclosingCanvasWindow?.agentState ?? .idle)|\(path)|\(agents)"
         }
         simple.turns = { [weak self] in
             guard let self, let path = self.codexTranscriptPath() ?? self.agyTranscriptPath() ?? self.claudeTranscript else { return nil }
@@ -1015,7 +1107,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
             // every look was 3% of the Pro's main thread during a pan).
             let revision = FileChanges.shared.revision(of: path)
             if revision == nil || self.followed?.path != path || self.followed?.revision != revision {
-                self.transcript.follow(path)
+                guard self.follow(path) else { return [] }
                 self.followed = (path, revision)
             }
             self.noteUnreadFile(path)
@@ -1028,12 +1120,20 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
             // it was a third of the Pro's main thread while agents worked,
             // and the canvas stuttered (30.11).
             let working = self.enclosingCanvasWindow?.agentState == .working
-            if let kept = self.keptTurns, kept.revision == self.transcript.revision, kept.working == working { return kept.turns }
-            let turns = SimpleTranscript.turns(self.transcript.messages, working: working)
-            self.keptTurns = (self.transcript.revision, working, turns)
+            var turns: [SimpleTurn]
+            if let kept = self.keptTurns, kept.revision == self.transcript.revision, kept.working == working { turns = kept.turns }
+            else {
+                turns = SimpleTranscript.turns(self.transcript.messages, working: working)
+                self.keptTurns = (self.transcript.revision, working, turns)
+            }
+            // Claude's agents at work, as the jobs chip last saw them (12.12):
+            // Claude Code lists them under its box, the simple view under the
+            // conversation.
+            if !self.subagents.isEmpty, !turns.isEmpty { turns[turns.count - 1].agents = self.subagents }
             return turns
         }
         simple.light = { [weak self] in self?.isLight ?? false }
+        simple.reading = { [weak self] in self?.transcript.isReading ?? false }
         simple.queuedWhole = { [weak self] in self?.transcript.queued ?? [] }
         simple.send = { [weak self] data in self?.sendRaw(data) }
         // Reply's quote goes with the prompt through `qeeplctl link-context`,
@@ -1084,7 +1184,6 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
 
     /// Reply's quote from a mirror on the other Mac, for this Claude's next prompt.
     func quoteArrived(_ words: String) { simple?.quoteArrived(words) }
-    var simpleView: SimpleClaudeView { simple.view }
     static let simpleDefaultsKey = "terminals.simpleView"
     /// Off unless the person turned it on in Settings (29.11: it is still being
     /// tried out; Kostya's two Macs have it on by their own setting).
@@ -1104,6 +1203,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         simple?.windowChanged(window)
         // A start watched before the window was on the canvas (a restore).
         if programStart != nil { enclosingCanvasWindow?.programStart = programStart }
+        if loading != nil { enclosingCanvasWindow?.loading = loading }
     }
 
     // MARK: - The conversation for the other Mac (0.4.245)
@@ -1116,9 +1216,20 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     func recentTalk() -> [ClaudeTranscript.Message]? {
         // Found here even when this window is asleep or out of sight: the
         // Air with its screen off still owes the Pro its conversations (29.11).
-        guard let path = conversationPath() else { return nil }
-        transcript.follow(path)
+        // Still being read, it goes with `shareTalk` once it is here.
+        guard let path = conversationPath(), follow(path) else { return nil }
         return SimpleTranscript.recent(transcript.messages)
+    }
+
+    /// Reads the conversation on; false while a long file is being read for the first time.
+    private func follow(_ path: String) -> Bool {
+        transcript.follow(path, first: !terminal.visibleRect.isEmpty) { [weak self] in
+            guard let self else { return }
+            // What was written meanwhile is read on at this look.
+            self.followed = nil
+            self.simple.conversationRead()
+            self.shareTalk()
+        }
     }
 
     /// After output, at most twice a second: new words of Claude's go to the
@@ -1210,6 +1321,12 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         // its own scrolling: the simple view reads the classic one, and Claude
         // kept offering the switch ("fullscreen_upsell"). Classic in Qeepl.
         env["CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"] = "1"
+        // A request lost on a bad line stands for 3 minutes before Claude
+        // asks again (2.1.346, recorded 14.12). A minute is plenty for the
+        // first byte, and the second try waits 10 minutes, so an API that is
+        // only slow loses nothing but one repeat. An `env` in Claude's own
+        // settings still wins.
+        env["CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS"] = "60000"
         env["TERM"] = "xterm-256color"
         env["COLORTERM"] = "truecolor"
         env["TERM_PROGRAM"] = "Qeepl"
@@ -1335,6 +1452,8 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// was replayed (`replaySaved(_:live:)`), now read on from the live pty.
     func adopt(fd: Int32, pid: pid_t, pending: Data = Data(), cleanDetach: Bool, savedCommand: String? = nil) {
         attentionQuietUntil = Date().addingTimeInterval(Self.restoreQuiet)
+        // Its ssh may have ended meanwhile: `reconnectDroppedSSH` brings it back.
+        if let savedCommand, savedCommand.contains(SSHSession.marker) { sshSeenAlive(savedCommand) }
         // What it printed while no Qeepl read it comes first, then the pty.
         if !pending.isEmpty {
             dataReceived(slice: [UInt8](pending)[...])
@@ -1494,12 +1613,31 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         isFrozen = false
         hangingUp = false
         tap.muted = false
+        // Read before the restore mark and the new prompt go under it.
+        let lost = command == nil ? LostAgent.read(terminal.visibleRowsText(0..<max(0, terminal.terminalDimensions.rows))) : nil
         initialCommand = command
         frozenCommand = nil
         rememberResumeWhileStarting(command)
         terminal.feed(text: Self.replayReset)
         modes.reset()
         start()
+        if let lost { showLost(lost) }
+        // Covered from the first moment, not from the first look.
+        loadingWatch?.look()
+    }
+
+    /// The agent this window had cannot come back: its waking animation
+    /// plays and fails like any other, the shell is under the card.
+    private func showLost(_ lost: (program: String, failure: LoadingFailure)) {
+        Log.info("window", "thaw: \(enclosingCanvasWindow?.id.prefix(8) ?? "?") \(lost.program) cannot come back: \(lost.failure.title)")
+        let at = Date()
+        loading = LoadingMoment(step: 0, program: lost.program)
+        DispatchQueue.main.asyncAfter(deadline: .now() + LostAgent.beat) { [weak self] in
+            guard let self, !self.isFrozen, self.loading == LoadingMoment(step: 0, program: lost.program) else { return }
+            // The person already works in the shell: no card over it.
+            if (self.typedAt ?? .distantPast) > at { self.loading = nil; return }
+            self.loading = LoadingMoment(step: 0, program: lost.program, failure: lost.failure)
+        }
     }
 
     private func finishDeferredThaw() {
@@ -1607,6 +1745,13 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         return runs
     }
 
+    /// Words typed into Claude's box and not sent, or a screen without a box
+    /// to read (a menu, a scrolled terminal): a restart would lose them.
+    var hasDraft: Bool {
+        guard runsClaude, let input = (terminal as? PaneTerminalView)?.inputSelection else { return false }
+        return !input.boxIsEmpty
+    }
+
     func busyReason() -> String? {
         guard let pid = shellPid else { return nil }
         if let child = Self.program(of: pid) { return Self.processName(of: child) }
@@ -1624,6 +1769,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// arbitrary command would re-run it, which is not safe.
     /// The agent this terminal ran at the last save, and when.
     private(set) var lastAgentCommand: (command: String, at: Date)?
+    private var saidShellLost: Date?
     /// Set when the Mac logs out, restarts or shuts down.
     static var powerOffAt: Date?
 
@@ -1649,7 +1795,11 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         // from under it (08.12: a stray copy of Qeepl took the shells and
         // they died with it; every agent came back as a bare shell).
         if let last = lastAgentCommand, !shellAlive {
-            Log.info("session", "terminal \((windowID ?? "?").prefix(8)) lost its shell; its agent comes back: \(last.command.prefix(80))")
+            // Once: a sleeping terminal has no shell either, and every save said it again.
+            if !isFrozen, saidShellLost != last.at {
+                saidShellLost = last.at
+                Log.info("session", "terminal \((windowID ?? "?").prefix(8)) lost its shell; its agent comes back: \(last.command.prefix(80))")
+            }
             return last.command
         }
         // The shell is at its prompt with no Claude: one the person ended was
@@ -1687,9 +1837,67 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         guard reason == "other", !isFrozen, !hangingUp, Self.powerOffAt == nil, process.running,
               let pid = shellPid, let child = Self.program(of: pid), Self.processName(of: child) == "claude",
               let command = liveResumableCommand(), Self.claudeCommand(command) != nil else { return }
+        let label = (windowID ?? "?").prefix(8)
+        var refusal: LoadingFailure?
+        guard Self.mayBringBack(command: command, locked: enclosingCanvasWindow?.isLocked == true,
+                                times: &broughtBack, label: String(label), refusal: &refusal) else {
+            // Nothing in the window can bring it back: the card says why (0.4.500).
+            if let refusal {
+                loadingWatch?.cancel()
+                loading = LoadingMoment(step: 2, program: "Claude", failure: refusal)
+            }
+            return
+        }
         killedAgent = (command, Date())
-        Log.info("window", "terminal \((windowID ?? "?").prefix(8)) lost its Claude to a signal: it comes back")
+        Log.info("window", "terminal \(label) lost its Claude to a signal: it comes back")
         bringBackKilledAgent(deadline: Date().addingTimeInterval(20))
+    }
+
+    /// When this terminal brought its Claude back lately.
+    private var broughtBack: [Date] = []
+    static let bringBackLimit = 3
+    static let bringBackWindow: TimeInterval = 10 * 60
+
+    /// Whether a Claude that ended with "other" comes back (23.12: Mixo's
+    /// conversation file was gone, `claude --resume` said "No conversation
+    /// found" and ended with "other"; Qeepl typed the resume again every
+    /// 1.3 s, 400 times, through the person's lock). Not into a locked
+    /// window, not to a conversation whose file is gone, and at most three
+    /// times in ten minutes.
+    /// `refusal` gets what the window's card says when it is not the lock (the person's own choice).
+    static func mayBringBack(command: String, locked: Bool, times: inout [Date], label: String,
+                             now: Date = Date(), home: String = NSHomeDirectory()) -> Bool {
+        var refusal: LoadingFailure?
+        return mayBringBack(command: command, locked: locked, times: &times, label: label, now: now, home: home, refusal: &refusal)
+    }
+
+    static func mayBringBack(command: String, locked: Bool, times: inout [Date], label: String,
+                             now: Date = Date(), home: String = NSHomeDirectory(), refusal: inout LoadingFailure?) -> Bool {
+        if locked {
+            Log.info("window", "terminal \(label) lost its Claude, locked: it stays at the shell")
+            return false
+        }
+        if let id = resumedID(command), resumedTranscript(command, home: home) == nil {
+            Log.warn("window", "terminal \(label) lost its Claude, its conversation \(id.prefix(8)) is gone: it stays at the shell")
+            refusal = .conversationGone("Claude")
+            return false
+        }
+        times = times.filter { now.timeIntervalSince($0) < bringBackWindow }
+        guard times.count < bringBackLimit else {
+            Log.warn("window", "terminal \(label) lost its Claude \(bringBackLimit + 1) times in \(Int(bringBackWindow / 60)) min: it stays at the shell")
+            refusal = .stoppedTooOften("Claude", times: bringBackLimit + 1, minutes: Int(bringBackWindow / 60))
+            return false
+        }
+        times.append(now)
+        return true
+    }
+
+    /// The conversation id of `claude --resume <id>`.
+    static func resumedID(_ command: String) -> String? {
+        guard let c = claudeCommand(command) else { return nil }
+        let words = c.rest.split(separator: " ").map(String.init)
+        guard let i = words.firstIndex(of: "--resume"), i + 1 < words.count, UUID(uuidString: words[i + 1]) != nil else { return nil }
+        return words[i + 1]
     }
 
     private func bringBackKilledAgent(deadline: Date) {
@@ -1728,7 +1936,10 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         guard let pid = shellPid, let child = Self.program(of: pid) else { return pending ?? droppedSSH() }
         let name = Self.processName(of: child)
         if ["claude", "codex", "ssh"].contains(name) { pendingRestoreCommand = nil }
-        if name != "ssh" { managedSSH = nil } // the shell runs something else now
+        if name != "ssh", let m = managedSSH {
+            // The shell runs something else now, the person's or its prompt's.
+            if personTyped(around: m) { managedSSH = nil } else if !["claude", "codex"].contains(name) { return droppedSSH() ?? pending }
+        }
         switch name {
         case "claude":
             let launch = Self.processLaunchInfo(pid: child.pid)
@@ -1764,11 +1975,11 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
                 let launch = SSHSession.remoteCommand(id: markerID ?? windowID, directory: agent.cwd, start: agent.command)
                 if !connection.contains("-t") && !connection.contains("-tt") { connection.insert("-t", at: 1) }
                 let command = (connection + [launch]).map(Self.shellQuote).joined(separator: " ")
-                managedSSH = (command, totalOutput)
+                sshSeenAlive(command)
                 return command
             }
             let command = argv.map(Self.shellQuote).joined(separator: " ")
-            if managed { managedSSH = (command, totalOutput) } else { managedSSH = nil }
+            if managed { sshSeenAlive(command) } else { managedSSH = nil }
             return command
         default:
             return pending
@@ -1779,13 +1990,14 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// not the person, ended it.
     private func droppedSSH() -> String? {
         guard let m = managedSSH else { return nil }
-        let mark = m.mark ?? 0 // restored without history: everything since the start
-        let since = totalOutput >= mark ? Int(totalOutput - mark) : 0
+        let since = totalOutput >= m.mark ? Int(totalOutput - m.mark) : 0
+        let typed = personTyped(around: m)
         // Lots of output since: the person has been working in this shell.
-        guard since < 65_536 else { managedSSH = nil; return nil }
+        guard since < 65_536 || !typed else { managedSSH = nil; return nil }
         // A little before the mark too: tmux's `[exited]` can land just
         // before the last time ssh was seen alive.
-        if Self.sshEndedByPerson(ring.suffix(since + 2048)) { managedSSH = nil; return nil }
+        let before = m.mark > m.floor ? Int(min(2048, m.mark - m.floor)) : 0
+        if Self.sshEndedByPerson(ring.suffix(since + before), typed: typed) { managedSSH = nil; return nil }
         return m.command
     }
 
@@ -1798,28 +2010,39 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// JobWatch calls this every 2 s. Only where Claude is known to run: its
     /// server hooks spoke, the ssh resumes it, or it reports its state.
     func followRemoteTalk() {
-        guard showsSimple, !isFrozen, process.running, let pid = shellPid, let child = Self.program(of: pid),
+        guard !isFrozen, process.running, let pid = shellPid, let child = Self.program(of: pid),
               Self.processName(of: child) == "ssh", let argv = Self.processArgv(pid: child.pid),
-              SSHSession.canManage(argv), let connection = SSHSession.connectionArguments(argv) else { return stopRemoteTalk() }
+              SSHSession.canManage(argv), let connection = SSHSession.connectionArguments(argv) else {
+            serverClaude = false
+            return stopRemoteTalk()
+        }
         let remote = argv.dropFirst(connection.count).joined(separator: " ")
         let agent = remoteAgentPID == child.pid ? remoteAgentSession : nil
         let resumed = Self.remoteResumedSession(remote)
+        let tmux = remote.components(separatedBy: "\n").first
+            .flatMap { $0.hasPrefix(SSHSession.marker) ? String($0.dropFirst(SSHSession.marker.count)) : nil }
         // After Qeepl restarts, the server's hooks and Claude's program status
         // say nothing until Claude's next turn: its box on the screen says it
         // is there. Once following, the server tells itself whether a Claude
         // is under the tmux pane, so the follower is kept.
-        guard agent != nil || resumed != nil || programStatusApp?.contains("claude") == true || remoteTalk != nil
-                || ClaudeScreen.bottomEnd(terminal.visibleRowsText(0..<terminal.terminalDimensions.rows)) != nil
-        else { return stopRemoteTalk() }
-        let tmux = remote.components(separatedBy: "\n").first
-            .flatMap { $0.hasPrefix(SSHSession.marker) ? String($0.dropFirst(SSHSession.marker.count)) : nil }
-        // The agent there may write to the terminal docked to this one, through
-        // files the follower picks up (`RemoteTalk.onMessage`).
+        let there = agent != nil || programStatusApp?.contains("claude") == true
+            || ClaudeScreen.bottomEnd(terminal.visibleRowsText(0..<terminal.terminalDimensions.rows)) != nil
+        // A note docks to it only in a session of Qeepl's: requests and
+        // answers go by the session's name.
+        serverClaude = tmux != nil && (there || remoteTalk?.copy != nil)
+        let controller = enclosingCanvasWindow?.controller
+        // The simple view reads the copy; a docked window needs the follower
+        // also with the simple view off.
+        let docked = windowID.map { controller?.partners(of: $0).isEmpty == false || controller?.linkedNotes(of: $0).isEmpty == false } ?? false
+        guard showsSimple || docked, there || resumed != nil || remoteTalk != nil else { return stopRemoteTalk() }
+        // The agent there may write to the terminal docked to this one, and
+        // work in a docked note, through files the follower picks up.
+        let noteContext = tmux.flatMap { session in windowID.flatMap { controller?.serverNoteContext(for: $0, session: session) } }
         let link = tmux.flatMap { session in
-            windowID.flatMap { enclosingCanvasWindow?.controller?.serverLinkContext(for: $0, outbox: "~/.qeepl/outbox/" + session) }
+            windowID.flatMap { controller?.serverLinkContext(for: $0, outbox: "~/.qeepl/outbox/" + session) }
         }
         let target = RemoteTalk.Target(connection: connection, tmuxSession: tmux,
-                                       sessionID: agent?.id ?? resumed, configDirectory: agent?.profile, link: link)
+                                       sessionID: agent?.id ?? resumed, configDirectory: agent?.profile)
         if remoteTalk == nil {
             let talk = RemoteTalk(label: String(windowID?.prefix(8) ?? "?"))
             talk.onCopy = { [weak self] path in self?.remoteCopyChanged(path) }
@@ -1829,11 +2052,21 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
                 let reply = controller.partnerSay(from: id, text: message.text, to: message.to)
                 if reply["ok"] as? Bool != true { Log.warn("link", "message from the server not delivered: \(reply["error"] ?? "?")") }
             }
+            talk.onRequest = { [weak self, weak talk] request in
+                guard let self, let talk, let id = self.windowID, let controller = self.enclosingCanvasWindow?.controller else { return }
+                let reply = controller.serverNoteReply(request.body, from: id)
+                let data = (try? JSONSerialization.data(withJSONObject: reply, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data()
+                talk.reply(to: request, String(decoding: data, as: UTF8.self))
+            }
             remoteTalk = talk
         }
+        let told = [link, noteContext].compactMap { $0 }
+        remoteTalk?.link = told.isEmpty ? nil : told.joined(separator: "\n\n")
         remoteTalk?.follow(target)
+        passServerNoteNews(context: noteContext)
     }
 
+    /// A Claude runs on the server this terminal's ssh is connected to.
     /// The connection of the ssh in front, if ssh is in front.
     func frontSSHConnection() -> [String]? {
         guard process.running, let pid = shellPid, let child = Self.program(of: pid),
@@ -1883,6 +2116,15 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         guard let r = remote.range(of: "claude --resume ([0-9A-Fa-f-]{36})", options: .regularExpression) else { return nil }
         let id = String(remote[r].dropFirst("claude --resume ".count))
         return UUID(uuidString: id) != nil ? id : nil
+    }
+
+    /// The ssh command line up to its host while this terminal runs ssh:
+    /// `RemoteFiles` copies the files the server's Claude names with it.
+    func sshConnection() -> [String]? {
+        guard let pid = shellPid, let child = Self.program(of: pid),
+              Self.processName(of: child) == "ssh",
+              let argv = Self.processArgv(pid: child.pid) else { return nil }
+        return SSHSession.connectionArguments(argv)
     }
 
     func sshHost() -> String? {
@@ -1986,6 +2228,17 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// until Claude's next step, and the simple view waited for it).
     func claudeTranscriptPath() -> String? {
         if let claudeTranscript { return claudeTranscript }
+        // Asleep since Qeepl started, no Claude has run here: its file is in
+        // the command that wakes it. Found only in the quarter of a second
+        // before the start watch let go of a frozen terminal, the windows
+        // that were looked at later kept the raw terminal (14.12).
+        if isFrozen {
+            if let f = foundTranscript, Date().timeIntervalSince(f.at) < 5 { return f.path }
+            let path = (frozenCommand ?? initialCommand).flatMap { Self.resumedTranscript($0) }
+            foundTranscript = (nil, path, Date())
+            if let path { claudeTranscript = path }
+            return path
+        }
         // Started again (a thaw, a restore): the file is known from the
         // command before Claude runs, and the simple view stays over the
         // shell's start and the old conversation Claude prints (10.12).
@@ -2184,9 +2437,11 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     }
 
     /// The processes of a background shell only wait for the person
-    /// (`AgentWork.isWait`): no job, the window may sleep.
+    /// (`AgentWork.isWait`) or are Claude Code's git monitor
+    /// (`AgentWork.isGitMonitor`): no job, the window may sleep.
     static func onlyWaits(_ pids: [pid_t]) -> Bool {
-        AgentWork.isWait(pids.map { Self.processArgv(pid: $0) ?? [Self.comm(of: $0)] })
+        let argvs = pids.map { Self.processArgv(pid: $0) ?? [Self.comm(of: $0)] }
+        return AgentWork.isWait(argvs) || AgentWork.isGitMonitor(argvs)
     }
 
     private let subagentWatch = SubagentWatch()
@@ -2567,7 +2822,8 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
             return
         }
         burstBytes = 0
-        if Self.isEscape(data), simple?.dismissFloating() == true { return }
+        enclosingCanvasWindow?.typedWhileLoading(data)
+        if Self.isEscape(data), !Self.isMetaPrefix(NSApp.currentEvent), simple?.dismissFloating() == true { return }
         if data.elementsEqual([0x0D]) { simple?.personSent() }
         // A paste comes bracketed (it starts with Esc), a picture as Ctrl+V:
         // either brings Claude's box up over what is read, as a typed key does.
@@ -2587,6 +2843,16 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// it for a program that asked for those keys.
     static func isEscape(_ data: ArraySlice<UInt8>) -> Bool {
         data.elementsEqual([0x1B]) || data.elementsEqual(Array("\u{1B}[27u".utf8))
+    }
+
+    /// The Esc the terminal sends ahead of a key held with Option (Option as
+    /// Meta: Option+Backspace is Esc, then DEL, in two sends). It is that
+    /// key, not the Esc key: it must not put Claude's box away (22.12: with
+    /// the box up over the conversation, Option+Backspace rubbed out a letter
+    /// instead of a word, the Esc half was taken for "put the box away").
+    static func isMetaPrefix(_ event: NSEvent?) -> Bool {
+        guard let event, event.type == .keyDown, event.keyCode != 53 else { return false }
+        return event.modifierFlags.contains(.option)
     }
 
     static func isPaste(_ data: ArraySlice<UInt8>) -> Bool {
@@ -2689,8 +2955,9 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
 
     func clipboardCopy(source: TerminalView, content: Data) {
         if let text = String(data: content, encoding: .utf8) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            // A program's own copy speaks up only where the person is: one
+            // working in the background may copy whenever it likes.
+            CopyTarget.put(text, quiet: source.window?.firstResponder !== source)
         }
     }
 
@@ -2725,19 +2992,18 @@ final class HeldSelectionView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let owner, let held = owner.heldSelection else { return }
+        guard let owner else { return }
+        var cells = owner.litCells
         // SwiftTerm shows its own selection while it has one; scrolled, the
         // cells are no longer the ones picked.
-        if owner.selectionActive || owner.terminalStateSnapshot().viewportRow != held.viewport { return }
+        if let held = owner.heldSelection, !owner.selectionActive, owner.terminalStateSnapshot().viewportRow == held.viewport {
+            cells += held.cells
+        }
         let cell = TerminalCell.size(owner)
-        let cols = owner.terminalDimensions.cols
         Palette.selection(light: false).withAlphaComponent(0.85).setFill()
-        for row in held.from.row...held.to.row {
-            let first = row == held.from.row ? held.from.col : 0
-            let last = row == held.to.row ? held.to.col : cols - 1
-            guard last >= first else { continue }
-            let y = bounds.height - CGFloat(row + 1) * cell.height
-            NSRect(x: CGFloat(first) * cell.width, y: y, width: CGFloat(last - first + 1) * cell.width, height: cell.height)
+        for (row, columns) in cells {
+            NSRect(x: CGFloat(columns.lowerBound) * cell.width, y: bounds.height - CGFloat(row + 1) * cell.height,
+                   width: CGFloat(columns.count) * cell.width, height: cell.height)
                 .fill(using: .plusLighter)
         }
     }

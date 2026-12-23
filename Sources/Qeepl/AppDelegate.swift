@@ -163,7 +163,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NoteJournal.shared.onEntry = { id, entry in NoteSync.shared.ownHistory(id, entry) }
         NoteArchive.shared.onChange = { NoteSync.shared.ownArchiveChanged() }
         NoteSync.shared.restoreMirrors()
-        UpdateController.shared.controller = canvas
         RemoteBridge.shared.startIfEnabled()
         RemoteClient.shared.startDiscovery()
         Licensing.shared.startApplying()
@@ -387,7 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         helpMenu.addItem(withTitle: L("Controls"), action: #selector(showControls), keyEquivalent: "/")
         helpMenu.addItem(withTitle: L("What's New"), action: #selector(showWhatsNew), keyEquivalent: "")
 
-        // Field editors and WebKit responders can detach from the controller's
+        // Field editors can detach from the controller's
         // responder chain. Menu clicks must have the same explicit owner as keys.
         for menu in [fileMenu, editMenu, viewMenu] {
             for item in menu.items {
@@ -497,17 +496,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private var blurView: CanvasFrostView?
 
-    func applyBlur() {
+    func applyBlur(animated: Bool = false) {
         let level = CanvasBackgroundAppearance.level()
-        // Solid (0.4.200): an opaque window, one flat grey without dots
-        // (0.4.210). Clicks pass through the background only with Empty
+        // Solid (0.4.200): an opaque window on the picked ground without dots
+        // (0.4.210, 0.4.453). Clicks pass through the background only with Empty
         // (29.11): with Blur or Solid nothing behind is clear enough to aim at,
         // a click stays on the canvas as with Option.
         let solid = level == CanvasBackgroundAppearance.solid
         window.isOpaque = solid
-        window.backgroundColor = solid ? Theme.solidCanvas : .clear
+        window.backgroundColor = solid ? Wallpaper.current.tone : .clear
         canvas.grid.isTransparent = !solid
         canvas.grid.isSolid = solid
+        canvas.showWallpaper(animated: animated)
         clickThrough.isEnabled = ClickThrough.passesClicks(background: level)
         guard level > 0, !solid else {
             blurView?.removeFromSuperview()

@@ -318,7 +318,8 @@ final class CardTile: BannerControl {
 
     private var played = false
     override func restyle() {
-        let a: CGFloat = pressed ? 0.17 : hovered ? 0.12 : 0.06
+        // 0.12 under the pointer was hardly seen next to 0.06 (18.12, `HoverVisibilityTests`).
+        let a: CGFloat = pressed ? 0.22 : hovered ? 0.16 : 0.06
         layer?.backgroundColor = Palette.ink.withAlphaComponent(a).cgColor
         // Its icon's motion as the pointer comes in, once per entry.
         if hovered, !played, let icon = parts?.0 as? LucideIconView { icon.play() }
@@ -416,10 +417,8 @@ final class CardSwatch: BannerControl {
 
 /// The quiet choices at the bottom: words that brighten under the pointer.
 final class CardLink: BannerControl {
-    let item: CardItem
     private let label: NSTextField
     init(_ item: CardItem) {
-        self.item = item
         label = CardMenu.label(item.shortcut.isEmpty ? item.title : "\(item.title)  \(item.shortcut)",
                                size: 11.5, weight: .regular, alpha: 0.5)
         super.init(frame: .zero)
@@ -440,7 +439,7 @@ final class CardLink: BannerControl {
 
     override func restyle() {
         label.textColor = Palette.ink.withAlphaComponent(pressed ? 1 : hovered ? 0.88 : 0.5)
-        layer?.backgroundColor = hovered ? Palette.ink.withAlphaComponent(0.06).cgColor : nil
+        layer?.backgroundColor = hovered ? Palette.ink.withAlphaComponent(0.1).cgColor : nil
     }
 }
 
@@ -458,12 +457,16 @@ extension CanvasViewController {
             return NSRect(x: (world.x - s.width / 2).rounded(), y: (world.y - s.height / 2).rounded(),
                           width: s.width, height: s.height)
         }
+        // The plus's card only makes a window.
+        let share = cell == nil ? shareCanvasCardItems() : []
+        let shareRows = share.isEmpty ? [] : [share]
         let card = CardMenu(
             tiles: [CardItem(title: L("Terminal"), symbol: "apple.terminal", shortcut: "⌘T") { [weak self] in
                         _ = self?.newTerminalByPerson(frame: frame(.terminal)) },
                     CardItem(title: L("Note"), symbol: "note.text", shortcut: "⌥⌘N") { [weak self] in
-                        self?.newNoteByPerson(frame: frame(.note)) }])
-        // Only the two tiles (29.11): Overview and Actual Size stay in View
+                        self?.newNoteByPerson(frame: frame(.note)) }],
+            rows: shareRows)
+        // The two tiles and sharing (29.11, 20.12): Overview and Actual Size stay in View
         // and on ⌘9 / ⌘0.
         let spot = seenWorldPoint(fromWindow: event.locationInWindow)
         card.anchor = { [weak self] in
@@ -484,7 +487,30 @@ extension CanvasViewController {
 }
 
 extension CanvasWindowView {
-    /// The header's and the note's "Lock Window" as a card row.
+    /// The end of every window's card, whatever it holds: sharing and Lock Window.
+    func windowCardItems() -> [CardItem] {
+        (controller?.shareCardItems(for: self) ?? []) + [lockCardItem()]
+    }
+
+    /// The card of what the window holds, for a right click outside its text:
+    /// on the header or an empty part.
+    func showCard(for event: NSEvent) {
+        if let t = ((contentPane as? TerminalPane)?.terminal ?? (contentPane as? RemoteTerminalPane)?.terminal) as? PaneTerminalView {
+            // No link is under this pointer.
+            t.rightClickFromAbove = true
+            t.rightClickedLink = nil
+            return t.rightMouseDown(with: event)
+        }
+        guard let pane = contentPane as? NotePane else {
+            controller?.showRowsCard([windowCardItems()], for: event)
+            return
+        }
+        let text = pane.textView
+        let edit = !pane.boardShown ? [NoteTextView.editRows(for: text)] : []
+        controller?.showRowsCard(edit + text.noteRows(window: self), for: event)
+    }
+
+    /// "Lock Window" as a card row.
     func lockCardItem() -> CardItem {
         CardItem(title: L("Lock Window"), symbol: "lock") { [weak self] in
             guard let self else { return }

@@ -127,9 +127,6 @@ enum AgyTranscript {
 /// Which conversation the agy in a terminal is in: the one whose database it
 /// holds open. Its file sits in the brain folder of the same app folder.
 enum AgySessions {
-    static var appData: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli")
-    }
 
     static func isTranscript(_ path: String) -> Bool {
         path.hasSuffix("/.system_generated/logs/transcript.jsonl") && path.contains("/brain/")

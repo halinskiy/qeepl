@@ -15,6 +15,12 @@ final class SimpleFiles: @unchecked Sendable {
     static let found = Notification.Name("QeeplSimpleFileFound")
     /// The conversation's folder while its text is laid out (main thread).
     static var folder: String?
+    /// The window while a conversation of another machine is laid out (main
+    /// thread): its full paths are links to `RemoteFiles`.
+    static var remoteWindow: String?
+    /// The names that gave no file while a conversation's text is laid out
+    /// (main thread), gathered only when someone put a set here.
+    static var missed: Set<String>?
     static var home = NSHomeDirectory()
     static let homeFolders = ["Downloads", "Desktop", "Documents", "Movies", "Pictures"]
     /// Spotlight, by exact file name; tests put their own here.
@@ -29,12 +35,24 @@ final class SimpleFiles: @unchecked Sendable {
     private var quick: [String: (file: URL?, at: Date)] = [:]
     private var spotted: [String: URL] = [:]
     private var searched: [String: Date] = [:]
+    /// Names still looked for, and the found ones not told yet.
+    private var searching = 0
+    private var untold: Set<String> = []
+    private var toldAt = Date.distantPast
+    /// A long row of searches is told in between this often.
+    static let tellEvery: TimeInterval = 3
     private static let quickFor: TimeInterval = 5
     private static let searchAgainAfter: TimeInterval = 600
 
     /// The file a path or name stands for, or nil (for now: a search may
     /// still find it and post `found`).
     func file(_ written: String, now: Date = Date()) -> URL? {
+        let hit = lookUp(written, now: now)
+        if hit == nil { Self.missed?.insert(written) }
+        return hit
+    }
+
+    private func lookUp(_ written: String, now: Date) -> URL? {
         let folder = Self.folder
         let key = (folder ?? "") + "\n" + written
         lock.lock()
@@ -57,16 +75,27 @@ final class SimpleFiles: @unchecked Sendable {
               searched[written].map({ now.timeIntervalSince($0) > Self.searchAgainAfter }) ?? true else { return nil }
         searched[written] = now
         let search = Self.search
+        if searching == 0 { toldAt = Date() }
+        searching += 1
         queue.async { [self] in
             let name = (written as NSString).lastPathComponent
             let hits = search(name).filter { !written.contains("/") || $0.path.hasSuffix("/" + written) }
-            guard (1...Self.fewHits).contains(hits.count) else { return }
-            let newest = hits.max { Self.modified($0) < Self.modified($1) } ?? hits[0]
+            let newest = (1...Self.fewHits).contains(hits.count) ? hits.max { Self.modified($0) < Self.modified($1) } : nil
             lock.lock()
-            spotted[written] = newest
-            quick = quick.filter { $0.value.file != nil }
+            if let newest {
+                spotted[written] = newest
+                quick = quick.filter { $0.value.file != nil }
+                untold.insert(written)
+            }
+            searching -= 1
+            // Told together once the row is through. A start asks for hundreds
+            // of names, and each one found laid every conversation out again:
+            // most of what held the canvas while its windows opened (14.12).
+            let names = searching == 0 || Date().timeIntervalSince(toldAt) > Self.tellEvery ? untold : []
+            if !names.isEmpty { untold = []; toldAt = Date() }
             lock.unlock()
-            DispatchQueue.main.async { NotificationCenter.default.post(name: Self.found, object: nil) }
+            guard !names.isEmpty else { return }
+            DispatchQueue.main.async { NotificationCenter.default.post(name: Self.found, object: names) }
         }
         return nil
     }
@@ -74,7 +103,7 @@ final class SimpleFiles: @unchecked Sendable {
     /// Forgets what it found (tests).
     func reset() {
         lock.lock()
-        quick = [:]; spotted = [:]; searched = [:]
+        quick = [:]; spotted = [:]; searched = [:]; untold = []
         lock.unlock()
     }
 
@@ -109,5 +138,36 @@ final class SimpleFiles: @unchecked Sendable {
         return String(decoding: data, as: UTF8.self).split(separator: "\n")
             .map { URL(fileURLWithPath: String($0)) }
             .filter { $0.lastPathComponent == name }
+    }
+}
+
+/// Conversations waiting to be laid out again for files found since: one at
+/// a time with a breath between them, and never while the canvas moves.
+@MainActor
+enum LinkRedraws {
+    private struct Waiting { weak var view: SimpleClaudeView? }
+    private static var waiting: [Waiting] = []
+    private static var running = false
+    static let gap: TimeInterval = 0.1
+
+    static func add(_ view: SimpleClaudeView) {
+        guard !waiting.contains(where: { $0.view === view }) else { return }
+        waiting.append(Waiting(view: view))
+        guard !running else { return }
+        running = true
+        next()
+    }
+
+    private static func next() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + gap) {
+            MainActor.assumeIsolated {
+                if !SimpleClock.cameraMoving {
+                    waiting.removeAll { $0.view == nil }
+                    if !waiting.isEmpty { waiting.removeFirst().view?.redrawLinks() }
+                }
+                guard !waiting.isEmpty else { return running = false }
+                next()
+            }
+        }
     }
 }

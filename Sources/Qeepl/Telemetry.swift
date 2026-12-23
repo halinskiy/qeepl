@@ -143,13 +143,6 @@ public final class Telemetry {
         }
     }
 
-    /// Report a permission state (accessibility / screen_recording / automation).
-    public func permission(_ kind: String, granted: Bool, extra: [String: Any] = [:]) {
-        var d: [String: Any] = ["kind": kind, "granted": granted]
-        for (k, v) in extra { d[k] = v }
-        track("permission", d)
-    }
-
     /// Accumulate a high-frequency counter; flushed as one aggregated event.
     public func bump(_ counter: String, group: String = "counters", by n: Int = 1) {
         q.async {

@@ -363,21 +363,29 @@ final class NoteTextView: NSTextView {
     /// passes a click whose menu is nil up the chain), it reached the canvas,
     /// whose own card (Terminal, Note) took its place (30.11).
     override func rightMouseDown(with event: NSEvent) {
-        if let w = enclosingCanvasWindow, let controller = w.controller {
-            controller.showRowsCard(cardRows(for: event, window: w), for: event)
-            return
-        }
+        if openCard(for: event) { return }
         super.rightMouseDown(with: event)
     }
+
+    /// The card, with the link or the path under the pointer lit while it is open.
+    private func openCard(for event: NSEvent) -> Bool {
+        guard let w = enclosingCanvasWindow, let controller = w.controller else { return false }
+        let card = controller.showRowsCard(cardRows(for: event, window: w), for: event)
+        if let link = linkUnder(event.locationInWindow) { LinkCard.light(self, link.range, while: card) }
+        return true
+    }
+
+    override func copy(_ sender: Any?) {
+        if let words = CopyTarget.selected(in: self) { CopyTarget.put(words) }
+    }
+
+    override func cut(_ sender: Any?) { CopyTarget.cut(from: self) }
 
     /// Right click: a card at the pointer with Cut,
     /// Copy, Paste and Lock Window, or, on a file path, open it, show it in
     /// Finder, copy it. Outside a canvas the system menus below stay.
     override func menu(for event: NSEvent) -> NSMenu? {
-        if let w = enclosingCanvasWindow, let controller = w.controller {
-            controller.showRowsCard(cardRows(for: event, window: w), for: event)
-            return nil
-        }
+        if openCard(for: event) { return nil }
         guard case .path(let path)? = clickTarget(at: event.locationInWindow) else { return super.menu(for: event) }
         let menu = NSMenu()
         let open = NSMenuItem(title: L("Open"), action: #selector(openPathItem(_:)), keyEquivalent: "")
@@ -396,22 +404,30 @@ final class NoteTextView: NSTextView {
             return [[CardItem(title: L("Open"), symbol: "arrow.up.forward.square") { pane?.openPath(path, reveal: false) },
                      CardItem(title: L("Show in Finder"), symbol: "folder") { pane?.openPath(path, reveal: true) },
                      CardItem(title: L("Copy Path"), symbol: "doc.on.doc") {
-                         NSPasteboard.general.clearContents()
-                         NSPasteboard.general.setString(path, forType: .string)
+                         CopyTarget.put(path, said: L("Path copied"))
                      }]]
         }
-        return [Self.editRows(for: self)] + noteRows(window: w)
+        let link = linkUnder(event.locationInWindow).map { [LinkCard.rows($0.url)] } ?? []
+        return link + [Self.editRows(for: self)] + noteRows(window: w)
     }
 
-    /// Cut, Copy and Paste for a text in the note: its own, or a message's
-    /// on the board.
+    /// Cut, Copy and Paste for a text in the note. A message on the board is
+    /// only read: its selected words, or all of it.
     static func editRows(for text: NSTextView) -> [CardItem] {
-        let picked = text.selectedRange().length > 0
+        // The words as they are now: the agent may write into the note while
+        // the card is open, and the text it was opened on is gone by then.
+        let words = CopyTarget.selected(in: text)
+        let picked = words != nil
+        if !text.isEditable {
+            let all = text.string
+            return [CardItem(title: picked ? L("Copy") : L("Copy Message"), symbol: "doc.on.doc", shortcut: picked ? "⌘C" : "",
+                             enabled: !all.isEmpty) { CopyTarget.put(words ?? all) }]
+        }
         let pastable = NSPasteboard.general.canReadObject(forClasses: [NSString.self], options: nil)
         return [
-            CardItem(title: L("Cut"), symbol: "scissors", shortcut: "⌘X", enabled: picked && text.isEditable) { [weak text] in text?.cut(nil) },
-            CardItem(title: L("Copy"), symbol: "doc.on.doc", shortcut: "⌘C", enabled: picked) { [weak text] in text?.copy(nil) },
-            CardItem(title: L("Paste"), symbol: "doc.on.clipboard", shortcut: "⌘V", enabled: pastable && text.isEditable) { [weak text] in text?.paste(nil) }]
+            CardItem(title: L("Cut"), symbol: "scissors", shortcut: "⌘X", enabled: picked) { [weak text] in if let text { CopyTarget.cut(from: text) } },
+            CardItem(title: L("Copy"), symbol: "doc.on.doc", shortcut: "⌘C", enabled: picked) { if let words { CopyTarget.put(words) } },
+            CardItem(title: L("Paste"), symbol: "doc.on.clipboard", shortcut: "⌘V", enabled: pastable) { [weak text] in text?.paste(nil) }]
     }
 
     /// The note's own rows: its colour, light or dark, sharing, Lock Window.
@@ -441,7 +457,7 @@ final class NoteTextView: NSTextView {
             if !dots.isEmpty { groups.append(dots) }
             if !more.isEmpty { groups.append(more) }
         }
-        groups.append([w.lockCardItem()])
+        groups.append(w.windowCardItems())
         return groups
     }
 
@@ -457,8 +473,7 @@ final class NoteTextView: NSTextView {
 
     @objc private func copyPathItem(_ sender: NSMenuItem) {
         guard let path = sender.representedObject as? String else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(NotePane.expandPath(path), forType: .string)
+        CopyTarget.put(NotePane.expandPath(path), said: L("Path copied"))
     }
 }
 

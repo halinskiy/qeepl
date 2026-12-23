@@ -18,13 +18,14 @@ usage:
   qeeplctl note [TEXT] [--title TITLE] [--at X,Y] [--size WxH] [--no-focus]
   qeeplctl note-set <id> <text>  # merged with what the person typed since
   qeeplctl note-set <id> --file <path>  # the text from a file
-  qeeplctl note-get <id>        # text + tasks with their comments
+  qeeplctl note-get <id>        # the note as JSON: text + tasks with their comments
   qeeplctl task-archive <id> [n|text]  # done tasks into the collapsed Done archive
   qeeplctl task-add <id> <text> [--section S] [--done]
   qeeplctl task-update <id> <n|text> [--working [--estimate 5-15m]|--done|--undone|--partial|--failed] [--text T] [--comment C] [--lesson L] [--fold Отложено]
   qeeplctl task-reply <id> <n|text> <reply>   # your reply in a task's conversation
   qeeplctl open <path-or-url>   # in the Mac's own app (Qeepl has no browser since 0.4.198)
   qeeplctl load                 # how busy this Mac and the other one are, and which is lighter
+  qeeplctl wait-free && COMMAND...  # a heavy command that waits its turn: one at a time on this Mac
   qeeplctl remote-run [--cwd DIR] [--title T] [--timeout S] [--no-wait] COMMAND...  # run on the other Mac, print its output, exit with its code
   qeeplctl remote-run-status [RUN]
   qeeplctl partner wait [--to NAME]   # wait for the answer to what you handed a linked Claude (0.4.164)
@@ -226,7 +227,7 @@ Qeepl notes are the person's live task board. When you work from a note, or the 
 8. Questions for the person go in as tasks too (one task per question), so the answer lands in its comment field. When a question has a few clear answers (choices, or variants they asked you to prepare), ask it with qeepl_task_reply {text: question, options: 2-4 short options, recommended: the one you advise}; they click one or write their own. A poll about a page of numbered variants lists every variant, its number first (up to 12), not a pick of four: the person chooses from the page and must find their number in the poll (Kostya 28.11). qeepl_note_get returns `options`, `recommended` and `chosen` (the option they picked). When they answer a poll somewhere else (in your chat, aloud), mark their choice in it yourself with qeepl_task_update {task, choose: the option}, then reply: the poll must not look unanswered.
 9. Notes for yourself (sources, rules, paths, context) go in one block at the bottom of the note, under the tasks and above the collapsed sections and Done: a line `%% For the agent`, the lines, a closing `%%`. It is drawn in a dashed frame apart from the tasks. Never leave such notes as loose text between tasks. Start it with your first task in a note, and every useful link and path (a page, a board, a file, a pull request) you open, make or give the person goes into it too, one line each saying what it is: the person finds them all in one place. Qeepl's replies say when one you gave is missing (`agentNotes`): add it at once.
 
-Heavy work: before a build, the tests or a release, call qeepl_load; when it says the other Mac is `lighter`, run it there with qeepl_remote_run (or `qeeplctl remote-run` from Bash for long work), without asking the person: your conversation stays here, only the command moves. Push your branch first and pull it in the command. Signing, notarizing and gh work there too: it is the person's own session. Work you hand to another Claude (`qeeplctl partner say`) comes back to you: Qeepl holds your Stop until its answer reached you (`qeeplctl partner wait` in the background waits for it). On an overloaded Mac Qeepl stops your first heavy command (builds, tests, simulators) while the other Mac is free: run it there. Only the command moves: you, this conversation and your task never move to the other Mac, you go on here with its output. The project must be there at the same path: push and `git pull` in the command, or, when it is not in git, `rsync` the folder to the other Mac's `host` from qeepl_load (ssh between the person's Macs works) and copy results back the same way; a tool missing there (an SDK, a simulator runtime) you ask the person about once, in the note with a poll. Only when it truly cannot move, run it again here and it passes. For room beside you, qeepl_move may shift a locked window idle for 30 minutes, never resize or close it. Do not litter the person's canvas: a qeepl_remote_run window closes by itself once its command ended; put quick checks into one command instead of a run each; a terminal you opened yourself (qeepl_term, a Claude you started on the other Mac) you close with qeepl_close as soon as you no longer need it.
+Heavy work: before a build, the tests or a release, call qeepl_load; when it says the other Mac is `lighter`, run it there with qeepl_remote_run (or `qeeplctl remote-run` from Bash for long work), without asking the person: your conversation stays here, only the command moves. Push your branch first and pull it in the command. Signing, notarizing and gh work there too: it is the person's own session. Work you hand to another Claude (`qeeplctl partner say`) comes back to you: Qeepl holds your Stop until its answer reached you (`qeeplctl partner wait` in the background waits for it). On an overloaded Mac Qeepl stops your first heavy command (builds, tests, simulators) while the other Mac is free: run it there. With no other Mac, one heavy command runs at a time: when Qeepl holds yours, run it as `qeeplctl wait-free && <command>` in the background, it starts when its turn comes. Only the command moves: you, this conversation and your task never move to the other Mac, you go on here with its output. The project must be there at the same path: push and `git pull` in the command, or, when it is not in git, `rsync` the folder to the other Mac's `host` from qeepl_load (ssh between the person's Macs works) and copy results back the same way; a tool missing there (an SDK, a simulator runtime) you ask the person about once, in the note with a poll. Only when it truly cannot move, run it again here and it passes. For room beside you, qeepl_move may shift a locked window idle for 30 minutes, never resize or close it. Do not litter the person's canvas: a qeepl_remote_run window closes by itself once its command ended; put quick checks into one command instead of a run each; a terminal you opened yourself (qeepl_term, a Claude you started on the other Mac) you close with qeepl_close as soon as you no longer need it.
 
 Terminals: a terminal the person opens offers their presets (qeepl_terminal_preset lists and edits them); yours never do, give qeepl_term a `command`.
 
@@ -312,7 +313,7 @@ func mcpTools() -> [[String: Any]] {
               "done": ["type": "boolean", "description": "true `[x]`, false `[ ]`"],
               "partial": ["type": "boolean", "description": "true marks it half done `[~]`"],
               "working": ["type": "boolean", "description": "true: you start this task now, its circle spins `[>]`. Set it before starting, then finish with done/partial/failed. false: stop the spinner without a result."],
-              "estimate": ["type": "string", "description": "With working: true, how long this task will really take you, from–to at your own speed as an AI agent: \"2-5m\", \"10-20m\", \"1-2h\", \"30m-1h\". Drawn as a bar under the task while it spins (orange once past the top), what it took once done. Give it again to re-estimate; the time already spent stays."],
+              "estimate": ["type": "string", "description": "With working: true, how long this task will really take you, from–to at your own speed as an AI agent: \"2-5m\", \"10-20m\", \"1-2h\", \"30m-1h\". Drawn as a bar under the task while it spins, what it took once done. Give it again to re-estimate; the time already spent stays."],
               "failed": ["type": "boolean", "description": "true marks it NOT done `[!]` (red): you could not do it. Say why in `comment`."],
               "lesson": ["type": "string", "description": "Your look back at an estimate you missed (the reply to done had `estimateReview`), or with done when you already know you missed: one or two lines in the person's language on what you will do differently when you estimate next time. Goes into the task's field; Qeepl gives your lessons back before your next estimates"],
               "comment": ["type": "string", "description": "Your reply in the task's comment field (what was done, why it failed, a question back): shown as your row of the thread, with a line under it for the person's answer. The person's text there stays"],
@@ -392,7 +393,7 @@ func mcpTools() -> [[String: Any]] {
              ["id": ["type": "string"]], required: ["id"]),
         tool("qeepl_input_state", "Read application, key-window and pane focus state without changing it."),
         tool("qeepl_settings",
-             "Read or change Qeepl > Settings, as the person can: background (empty, blur, solid), windowGap (0-16 pt), showTools, showMinimap, edgeGlow, sleepAfter (\"30 min\" … \"Never\"), sleepingOpacity (0.05-1), darkNotes, allowRemote. No arguments reads them with their choices and `access` (free or pro); set {key: value, …} changes them at once. On Free, lightTerminals, simpleClaude and allowRemote are refused as Qeepl Pro.",
+             "Read or change Qeepl > Settings, as the person can: background (empty, blur, solid), wallpaper (what lies under the windows on solid: an id from wallpaperChoices such as haze, pearl, ink, or a path to a picture; turns solid on), wallpaperBlur (0-80) and wallpaperDim (0-0.7) for the person's own picture, windowGap (0-16 pt), showTools, showMinimap, edgeGlow, sleepAfter (\"30 min\" … \"Never\"), sleepingOpacity (0.05-1), darkNotes, loadingScreen (a picture over a terminal that is waking up), loadingAnimation (an id from loadingAnimationChoices such as orbit), allowRemote. No arguments reads them with their choices and `access` (free or pro); set {key: value, …} changes them at once. On Free, lightTerminals, simpleClaude and allowRemote are refused as Qeepl Pro.",
              ["set": ["type": "object", "additionalProperties": true, "description": "Settings to change, e.g. {\"background\": \"blur\", \"edgeGlow\": true}"]]),
         tool("qeepl_command", "Run any Qeepl IPC command. Supports frame, remote-status/connect/disconnect/allow, update-status, reopen (last closed window), undo/redo (canvas moves and closes), note-color {id, color}, profile-rename {name}, lock {id, locked} and future commands. Creation defaults to focus:false. Explicit focus/goto/profile operations move the user's canvas.",
              ["command": ["type": "string"], "arguments": ["type": "object", "additionalProperties": true]], required: ["command"]),
@@ -671,6 +672,29 @@ case "open":
     exit(opener.terminationStatus)
 case "load":
     request["cmd"] = "load"
+case "wait-free":
+    // In front of a heavy command: ends when no other terminal runs one and
+    // the Mac is not overloaded. Never blocks for good, and never fails: the
+    // command after `&&` must run.
+    guard let id = ProcessInfo.processInfo.environment["QEEPL_WINDOW_ID"], !id.isEmpty else { exit(0) }
+    socketTimeout = 5
+    let limit = Date().addingTimeInterval(900)
+    var told = ""
+    while Date() < limit {
+        guard let r = try? trySend(["cmd": "heavy-wait", "id": id]), (r["ok"] as? Bool) == true else {
+            // A Qeepl too old or away: no turn to wait for, unless it only restarts.
+            if told.isEmpty { exit(0) }
+            Thread.sleep(forTimeInterval: 5)
+            continue
+        }
+        if (r["free"] as? Bool) == true { exit(0) }
+        let why = r["why"] as? String ?? ""
+        if told.isEmpty { print("Waiting: \(why)"); fflush(stdout) }
+        told = why
+        Thread.sleep(forTimeInterval: 5)
+    }
+    print("Waited 15 minutes, going on: \(told)")
+    exit(0)
 case "remote-run":
     var start: [String: Any] = ["cmd": "remote-run"]
     var wait = 6 * 3600.0
@@ -760,8 +784,11 @@ case "statusline":
     // Claude has no limits until it answers once in this run (a
     // restored conversation showed none): the profile's last ones fill in,
     // for the person's own line too.
-    if LimitsMemory.fill(&json, env: ProcessInfo.processInfo.environment),
-       let data = try? JSONSerialization.data(withJSONObject: json) { input = data }
+    let limitsOwn = LimitsMemory.current(json)
+    var changed = LimitsMemory.fill(&json, env: ProcessInfo.processInfo.environment)
+    if ContextMemory.fill(&json, env: ProcessInfo.processInfo.environment) { changed = true }
+    var inks: [String: [Int]] = [:]
+    var named: String?
     if let id = ProcessInfo.processInfo.environment["QEEPL_WINDOW_ID"], !id.isEmpty {
         var status: [String: Any] = [:]
         if let m = (json["model"] as? [String: Any])?["display_name"] as? String { status["model"] = m }
@@ -774,13 +801,24 @@ case "statusline":
         }
         var req: [String: Any] = ["cmd": "claude-status", "id": id, "status": status]
         if let pid = nearestAncestor(named: "claude") { req["claude_pid"] = Int(pid) }
+        // Qeepl names the subscription by the account this folder is signed in to (17.12).
+        req["config_dir"] = ProcessInfo.processInfo.environment["CLAUDE_CONFIG_DIR"] ?? ""
+        // Said by this Claude itself: Qeepl keeps them for the whole subscription.
+        // Otherwise it answers with the newest it knows, from another folder
+        // or the other Mac (19.12).
+        if limitsOwn { req["limits"] = "own" }
         socketTimeout = 1
-        _ = try? trySend(req)
+        let reply = try? trySend(req)
+        inks = reply?["inks"] as? [String: [Int]] ?? [:]
+        named = (reply?["profile"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+        if !limitsOwn, let known = reply?["limits"] as? [String: Any], LimitsMemory.take(known, into: &json) { changed = true }
     }
-    // Which Claude this is, on a Mac with several profiles.
-    let profile = claudeProfileLabel(ProcessInfo.processInfo.environment)
+    if changed, let data = try? JSONSerialization.data(withJSONObject: json) { input = data }
+    // Which Claude this is, on a Mac with several profiles: by its account
+    // as the presets call it, the folder's name without Qeepl.
+    let profile = claudeProfileLabel(ProcessInfo.processInfo.environment).map { named ?? $0 }
     guard let previous, !previous.isEmpty else {
-        print(withClaudeProfile(claudeStatusText(json), profile))
+        print(withClaudeProfile(withUsageInks(claudeStatusText(json), inks), profile))
         exit(0)
     }
     // A command that does not read its input closes the pipe: no SIGPIPE.
@@ -792,7 +830,7 @@ case "statusline":
     p.standardInput = stdin
     p.standardOutput = stdout
     do { try p.run() } catch {
-        print(withClaudeProfile(claudeStatusText(json), profile))
+        print(withClaudeProfile(withUsageInks(claudeStatusText(json), inks), profile))
         exit(0)
     }
     try? stdout.fileHandleForWriting.close()   // else the read below never ends
@@ -800,7 +838,7 @@ case "statusline":
     try? stdin.fileHandleForWriting.close()
     let printed = stdout.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
-    FileHandle.standardOutput.write(Data(withClaudeProfile(String(decoding: printed, as: UTF8.self), profile).utf8))
+    FileHandle.standardOutput.write(Data(withClaudeProfile(withUsageInks(String(decoding: printed, as: UTF8.self), inks), profile).utf8))
     exit(0)   // never 1: the settings line would run the person's command again
 case "agent-hook":
     // Never slows Claude down and never fails it: short socket timeouts,
@@ -831,9 +869,14 @@ case "link-context":
     // Sync UserPromptSubmit hook: a linked Claude learns about its partner.
     // Prints nothing unless linked; never fails or slows the prompt.
     guard let id = ProcessInfo.processInfo.environment["QEEPL_WINDOW_ID"], !id.isEmpty else { exit(0) }
-    _ = FileHandle.standardInput.readDataToEndOfFile()
-    socketTimeout = 1
-    if let r = try? trySend(["cmd": "link-context", "id": id, "rewake": claudeWakesHooks()]), let context = r["context"] as? String {
+    let asked = (try? JSONSerialization.jsonObject(with: FileHandle.standardInput.readDataToEndOfFile())) as? [String: Any] ?? [:]
+    // It can carry the words the person replies to: a Qeepl busy for a moment
+    // is waited for, or the message would go without them.
+    socketTimeout = 8
+    var request: [String: Any] = ["cmd": "link-context", "id": id, "rewake": claudeWakesHooks()]
+    // Whose prompt this is: Claude runs the hook for its own notices too.
+    if let prompt = asked["prompt"] as? String { request["prompt"] = String(prompt.prefix(200_000)) }
+    if let r = try? trySend(request), let context = r["context"] as? String {
         let out: [String: Any] = ["hookSpecificOutput": ["hookEventName": "UserPromptSubmit",
                                                           "additionalContext": context]]
         if let data = try? JSONSerialization.data(withJSONObject: out) { print(String(decoding: data, as: UTF8.self)) }
@@ -1149,6 +1192,14 @@ if command == "rpc" {
     print("Qeepl \(v) (\(b))")
 } else if request["cmd"] as? String == "logs" {
     for line in (response["lines"] as? [String]) ?? [] { print(line) }
+} else if request["cmd"] as? String == "note-get" {
+    // The note's text and tasks as JSON, as the help says. It printed only
+    // the id, and an agent that read the note this way wrote another, stale
+    // text over it (18.11, 11.12).
+    if let data = try? JSONSerialization.data(withJSONObject: response, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+       let json = String(data: data, encoding: .utf8) {
+        print(json)
+    }
 } else if let note = response["note"] as? String {
     print(note)
 } else if let id = response["id"] as? String {
@@ -1211,6 +1262,28 @@ enum LimitsMemory {
         return base.appendingPathComponent("claude-limits").appendingPathComponent(key + ".json")
     }
 
+    /// Claude gave limits itself, and one of them has not renewed since.
+    static func current(_ json: [String: Any], now: Date = Date()) -> Bool {
+        let limits = json["rate_limits"] as? [String: Any] ?? [:]
+        return kinds.contains {
+            ((limits[$0] as? [String: Any])?["resets_at"] as? NSNumber).map { $0.doubleValue > now.timeIntervalSince1970 } == true
+        }
+    }
+
+    /// Puts in what Qeepl knows of the subscription ("week", "weekResets"),
+    /// as Claude would have written it. True when there was something.
+    static func take(_ known: [String: Any], into json: inout [String: Any]) -> Bool {
+        var limits = json["rate_limits"] as? [String: Any] ?? [:]
+        var took = false
+        for (kind, name) in [("five_hour", "fiveHour"), ("seven_day", "week")] {
+            guard let used = known[name] as? NSNumber, let resets = known[name + "Resets"] as? NSNumber else { continue }
+            limits[kind] = ["used_percentage": used, "resets_at": resets]
+            took = true
+        }
+        if took { json["rate_limits"] = limits }
+        return took
+    }
+
     /// Remembers the limits Claude gave, or fills them in from memory while
     /// it has none. True when it filled them in.
     @discardableResult
@@ -1242,6 +1315,53 @@ enum LimitsMemory {
     }
 }
 
+/// How full each conversation was when Claude last counted it. After a
+/// restart Claude says nothing until its next answer, and right after it
+/// compacts it says 0: "ctx 0%" read as nothing left (14.12). The last number
+/// stands in for the silence; after compacting there is none till the answer.
+enum ContextMemory {
+    static func file(_ session: String, _ env: [String: String]) -> URL {
+        LimitsMemory.file(env).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("claude-context").appendingPathComponent(session)
+    }
+
+    /// True when it changed `json`.
+    @discardableResult
+    static func fill(_ json: inout [String: Any], env: [String: String], now: Date = Date()) -> Bool {
+        guard let session = json["session_id"] as? String, UUID(uuidString: session) != nil,
+              var window = json["context_window"] as? [String: Any] else { return false }
+        let fm = FileManager.default, url = file(session, env)
+        let saved = (try? String(contentsOf: url, encoding: .utf8)).flatMap(Double.init)
+        if let percent = window["used_percentage"] as? NSNumber {
+            if percent.doubleValue > 0 {
+                guard saved != percent.doubleValue else { return false }
+                if saved == nil { forgetOld(in: url.deletingLastPathComponent(), now: now) }
+                try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try? Data("\(percent.doubleValue)".utf8).write(to: url, options: .atomic)
+                return false
+            }
+            guard (window["total_input_tokens"] as? NSNumber)?.intValue == 0 else { return false }
+            try? fm.removeItem(at: url)
+            window["used_percentage"] = NSNull()
+        } else {
+            guard let saved else { return false }
+            window["used_percentage"] = saved
+        }
+        json["context_window"] = window
+        return true
+    }
+
+    /// Conversations not counted for a month: Claude has deleted them too.
+    private static func forgetOld(in folder: URL, now: Date) {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        for f in files {
+            guard let at = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+                  now.timeIntervalSince(at) > 30 * 24 * 3600 else { continue }
+            try? FileManager.default.removeItem(at: f)
+        }
+    }
+}
+
 func claudeProfileLabel(_ env: [String: String]) -> String? {
     let fm = FileManager.default
     let (dir, standard, home) = claudeConfigDir(env)
@@ -1260,6 +1380,19 @@ func claudeProfileLabel(_ env: [String: String]) -> String? {
     return words.isEmpty ? nil : words.joined(separator: " ")
 }
 
+/// "ctx 63%", "5h 63%" and "wk 63%" in the colors Qeepl gives them once half is used up
+/// (`Palette.usageInk`). The day a week renews, "(18)" after it, stays quiet. A line with
+/// colors of its own stays as the person made it.
+func withUsageInks(_ text: String, _ inks: [String: [Int]]) -> String {
+    guard !text.contains("\u{1B}") else { return text }
+    var out = text
+    for (label, ink) in inks where ink.count == 3 {
+        guard let found = out.range(of: "\\b\(label) \\d+%", options: .regularExpression) else { continue }
+        out.replaceSubrange(found, with: "\u{1B}[38;2;\(ink[0]);\(ink[1]);\(ink[2])m\(out[found])\u{1B}[39m")
+    }
+    return out
+}
+
 /// The profile after the first line of the status line: "Opus 5.5 · ctx 17%
 /// · wk 29% · Claude Boss".
 func withClaudeProfile(_ text: String, _ profile: String?) -> String {
@@ -1273,17 +1406,14 @@ func withClaudeProfile(_ text: String, _ profile: String?) -> String {
 
 /// The Claude Code this hook runs under starts Stop hooks in the background
 /// with `asyncRewake` (2.1.287 and newer, ClaudeHooks.wakeMinimumVersion),
-/// read from its executable (`…/claude/versions/2.1.332`). An older one, or
-/// one installed another way, would run `note-wake` inside its Stop.
+/// read from its executable (`ClaudePath`). An older one, or one installed
+/// another way, would run `note-wake` inside its Stop.
 func claudeWakesHooks() -> Bool {
     guard let pid = nearestAncestor(named: "claude") else { return false }
     var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
     guard proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return false }
-    let path = String(cString: buf)
-    guard (path as NSString).deletingLastPathComponent.hasSuffix("/versions") else { return false }
-    let parts = (path as NSString).lastPathComponent.split(separator: ".").compactMap { Int($0) }
-    guard parts.count == 3 else { return false }
-    return !parts.lexicographicallyPrecedes([2, 1, 287])
+    guard let version = ClaudePath.version(String(cString: buf)) else { return false }
+    return !version.lexicographicallyPrecedes([2, 1, 287])
 }
 
 func nearestAncestor(named name: String) -> pid_t? {

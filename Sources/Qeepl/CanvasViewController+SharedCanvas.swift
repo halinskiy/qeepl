@@ -27,6 +27,7 @@ extension CanvasViewController {
     func dragFinished() {
         lowerCarriedWindows()
         stopEdgePan()
+        endDragWatch()
         endLayoutStep()
         RemoteBridge.shared.resendDraggedFrames()
         RemoteClient.shared.resendDraggedFrames()
@@ -61,6 +62,9 @@ extension CanvasViewController {
         // being "in the hand" themselves, and the other Mac's notes kept
         // jumping off them mid-drag. The drop decides (`dragFinished` checks).
         guard !isPersonDragging else { return 0 }
+        // Windows parting or closing up for a docking mode pass over others
+        // on their way: only where they land counts (0.4.481).
+        guard !regapping, !regapAnimating, Date() > regapQuietUntil else { return 0 }
         // A window in someone's hand on the other Mac is not in the way yet:
         // only its drop counts (0.4.160).
         let mirrors = canvasWindows.filter {
@@ -70,19 +74,19 @@ extension CanvasViewController {
         var moved = 0
         var later = false
         var done = Set<ObjectIdentifier>()
-        for w in canvasWindows where !w.isMirror && !w.isLocked && !w.isClosing && !w.isBeingDragged && !w.isRemotelyDragged {
+        for w in canvasWindows where !w.isMirror && !w.isClosing && !w.isBeingDragged && !w.isRemotelyDragged {
             guard !done.contains(ObjectIdentifier(w)) else { continue }
             if let t = w.remoteMovedAt, Date().timeIntervalSince(t) < 0.6 { later = true; continue }
             // Its own dock partner is never in its way: an overlap between
             // them is a frame of the other Mac's half still on its way
             // (27.11: the Project note left its terminal for one).
-            let group = dockedGroup(of: w)
+            let group = dockedGroup(of: w, touching: false)
             let hits = mirrors.filter { m in Self.framesOverlap(m.frame, w.frame) && !group.contains { $0 === m } }
             guard !hits.isEmpty, hits.contains(where: { givesWay(w, to: $0) }) else { continue }
             if group.count > 1 {
                 // A docked group gives way as one, never one window of it.
                 for g in group { done.insert(ObjectIdentifier(g)) }
-                guard !group.contains(where: { $0.isLocked || $0.isBeingDragged || $0.isRemotelyDragged }),
+                guard !group.contains(where: { $0.isBeingDragged || $0.isRemotelyDragged }),
                       let shift = freeShift(for: group) else { continue }
                 Log.info("grid", "docked group of \(group.count) with \(w.kind.rawValue) \(w.id.prefix(8)) gives way to \(hits[0].hostBadge ?? "the other Mac")'s window")
                 for g in group { g.frame = g.frame.offsetBy(dx: shift.width, dy: shift.height) }
@@ -127,8 +131,11 @@ extension CanvasViewController {
 
     /// True when the window here is the one to move off `mirror`.
     func givesWay(_ w: CanvasWindowView, to mirror: CanvasWindowView) -> Bool {
-        if w.isLocked { return false }
-        if mirror.isLocked { return true }
+        // An awake window gives way to a sleeping one. Two sleepers go by the
+        // rules of two awake windows: until 17.12 a sleeping window never
+        // moved, and after a restart, every window asleep on both Macs, ten
+        // pairs stood on each other for good (a drop there swapped nothing).
+        if w.isLocked != mirror.isLocked { return mirror.isLocked }
         guard let other = ownerPeer(of: mirror) else { return true }  // an older Mac: it never moves
         let seen = w.kind == .note || RemoteBridge.shared.subscriberPeers.contains(other)
         guard seen else { return true }

@@ -82,7 +82,8 @@ extension CanvasViewController {
             let s = seenZoom
             // The anchor's place on the screen stays: (anchor − origin)·s = (anchor − next)·z.
             let next = NSPoint(x: anchor.x - (anchor.x - origin.x) * s / z, y: anchor.y - (anchor.y - origin.y) * s / z)
-            if lensShowsOnlyDrawn(origin: next, zoom: z) { return showThroughLens(origin: next, zoom: z) }
+            guard let refusal = lensRefusal(origin: next, zoom: z) else { return showThroughLens(origin: next, zoom: z) }
+            logLensRefusal(refusal, zoom: z)
         }
         commitLens()
         scrollView.setMagnification(z, centeredAt: worldView.convert(p, from: nil))
@@ -93,18 +94,41 @@ extension CanvasViewController {
     /// picture and a Metal terminal exist whole); and not so much closer, or
     /// farther, that the pictures blur or the next screen is far from ready.
     func lensShowsOnlyDrawn(origin: NSPoint, zoom: CGFloat) -> Bool {
+        lensRefusal(origin: origin, zoom: zoom) == nil
+    }
+
+    /// Why the lens cannot show the camera at `origin` and `zoom`, nil when it
+    /// can: `kind` for the log's throttle, `detail` for the person reading it.
+    func lensRefusal(origin: NSPoint, zoom: CGFloat) -> (kind: String, detail: String)? {
         let clip = scrollView.contentView
         let m = scrollView.magnification
-        guard zoom >= m * Self.lensMinScale, zoom <= m * Self.lensMaxScale else { return false }
+        guard zoom >= m * Self.lensMinScale, zoom <= m * Self.lensMaxScale else {
+            return ("scale", String(format: "%.2f of AppKit's zoom", zoom / m))
+        }
         let seen = NSRect(x: origin.x, y: origin.y, width: clip.frame.width / zoom, height: clip.frame.height / zoom)
         // Half a screen pixel of slack: rounding, not new ground.
         let slack = 0.5 / (m * (view.window?.backingScaleFactor ?? 2))
         let drawn = clip.bounds.insetBy(dx: -slack, dy: -slack)
-        if drawn.contains(seen) { return zoom >= m }
-        guard Self.motionPicturesEnabled, motionReach.contains(seen) else { return false }
-        return !canvasWindows.contains { w in
+        if drawn.contains(seen) { return zoom >= m ? nil : ("drawn", "zoom out inside what AppKit drew") }
+        guard Self.motionPicturesEnabled else { return ("pictures", "motion pictures are off") }
+        guard motionReach.contains(seen) else { return ("reach", "past the pictures' reach") }
+        let bare = canvasWindows.filter { w in
             !w.isClosing && !w.isHidden && w.frame.intersects(seen) && !drawn.contains(w.frame) && w.motionStill == nil
         }
+        guard !bare.isEmpty else { return nil }
+        let scale = motionScale
+        let named = bare.prefix(4).map { "\($0.title.prefix(24)) (\($0.whyNoMotionPicture(scale: scale)))" }
+        return ("windows", "\(bare.count) at the edge without a picture: " + named.joined(separator: ", "))
+    }
+
+    /// The lens gave the camera back to AppKit: one line per kind of reason
+    /// every 2 s, so a slow zoom out names the window that holds it.
+    func logLensRefusal(_ refusal: (kind: String, detail: String), zoom: CGFloat) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let key = "lens-" + refusal.kind
+        guard now - (zoomDiagnosticTimes[key] ?? -.infinity) >= 2 else { return }
+        zoomDiagnosticTimes[key] = now
+        Log.info("zoom", "lens refused \(zoom < scrollView.magnification ? "out" : "in"): \(refusal.detail)")
     }
 
     /// The person sees the camera at `origin` (top left, world) and `zoom`.
@@ -136,6 +160,7 @@ extension CanvasViewController {
     /// AppKit takes the camera the lens shows: the transform goes, the clip
     /// moves and zooms there, the windows in sight draw once.
     func commitLens() {
+        let stallMark = StallWatch.begin("commit-lens"); defer { StallWatch.end(stallMark) }
         lensWork?.cancel()
         lensWork = nil
         guard let target = lens else { return }

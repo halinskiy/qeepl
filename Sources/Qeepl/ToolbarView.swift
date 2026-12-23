@@ -138,14 +138,13 @@ final class ToolCircle: BannerControl {
     }
 
     override func restyle() {
-        let bg: NSColor
-        if isActive { bg = pressed ? Palette.neutral(0xE2E2E2) : hovered ? Palette.ink : Palette.neutral(0xF2F2F2) }
-        else { bg = pressed ? Palette.neutral(0x3A3A3C) : hovered ? Palette.neutral(0x2E2E30) : Theme.hudBackground }
-        layer?.backgroundColor = bg.cgColor
-        layer?.borderColor = (isActive ? Palette.neutral(0xF2F2F2) : Theme.hudBorder).cgColor
-        layer?.shadowOpacity = isActive ? 0.45 : 0
-        layer?.shadowRadius = 7
-        layer?.shadowOffset = CGSize(width: 0, height: -4)
+        if isActive {
+            LightPill.restyle(layer, hovered: hovered, pressed: pressed, shadow: .init(opacity: 0.45, radius: 7, y: -4))
+        } else {
+            layer?.backgroundColor = (pressed ? Palette.neutral(0x3A3A3C) : hovered ? Palette.neutral(0x2E2E30) : Theme.hudBackground).cgColor
+            layer?.shadowOpacity = 0
+        }
+        layer?.borderColor = (isActive ? LightPill.rest : Theme.hudBorder).cgColor
         icon.setColor(isActive ? Palette.shade.cgColor : Palette.ink.withAlphaComponent(hovered ? 1 : 0.75).cgColor)
     }
 }

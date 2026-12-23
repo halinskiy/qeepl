@@ -16,9 +16,12 @@ final class RemoteTalk {
         /// From the server's hooks or `claude --resume`, for an ssh without tmux.
         var sessionID: String?
         var configDirectory: String?
-        /// What the agent on the server is told of the terminal docked to
-        /// this one and how to write to it; nil with nothing docked.
-        var link: String?
+    }
+
+    /// A request of the server's note tool: its answer goes back under `name`.
+    struct Request: Equatable {
+        var name: String
+        var body: String
     }
 
     private(set) var target: Target?
@@ -28,6 +31,15 @@ final class RemoteTalk {
     var onCopy: ((String?) -> Void)?
     /// A message the agent on the server left for the docked terminal, on main.
     var onMessage: ((String) -> Void)?
+    /// What its note tool (`ServerNotes.tool`) asked, on main: answered with `reply`.
+    var onRequest: ((Request) -> Void)?
+    /// What the agent there is told of the windows docked to this one and how
+    /// to write to them; nil with nothing docked. A change goes down the open
+    /// connection, the follower is not started again for it.
+    var link: String? { didSet { if link != oldValue { sendLink() } } }
+    /// Whether the server's Claude has Qeepl's hook that reads `link` before
+    /// each prompt; nil until the server says.
+    private(set) var readsLink: Bool?
     /// The server Claude's agents still at work, from their meta files
     /// (`SubagentMeta`), and when that Claude started: its jobs chip.
     private(set) var agents: [SubagentMeta] = []
@@ -37,6 +49,10 @@ final class RemoteTalk {
     /// Where the copies go; Qeepl's own folder unless a test gives one.
     private let folder: URL?
     private var process: Process?
+    /// What goes to the script there. Written off the main thread: a slow
+    /// connection fills the pipe.
+    private var input: FileHandle?
+    private let sending = DispatchQueue(label: "qeepl.remote-talk.input")
     private var writer: CopyWriter?
     private var startedAt = Date.distantPast
     private var failures = 0
@@ -84,6 +100,8 @@ final class RemoteTalk {
             if p.isRunning { p.terminate() }
         }
         process = nil
+        input = nil
+        readsLink = nil
         writer?.close()
         writer = nil
         agents = []
@@ -91,18 +109,33 @@ final class RemoteTalk {
         setCopy(nil)
     }
 
+    private func sendLink() {
+        if let link { send("link - " + Data(link.utf8).base64EncodedString()) } else { send("unlink - -") }
+    }
+
+    /// The answer to a request of the server's note tool.
+    func reply(to request: Request, _ text: String) {
+        send("reply \(request.name) " + Data(text.utf8).base64EncodedString())
+    }
+
+    private func send(_ line: String) {
+        guard let input else { return }
+        sending.async { try? input.write(contentsOf: Data((line + "\n").utf8)) }
+    }
+
     /// The `GS` frame of the server's script: its Claude's start (seconds
-    /// since 1970, empty when unknown), then a line per unfinished meta file,
+    /// since 1970, empty when unknown) and "hook" when Claude there reads the
+    /// link before each prompt, then a line per unfinished meta file,
     /// "<its time> <its JSON>".
-    static func agents(from text: String) -> (started: Date?, agents: [SubagentMeta]) {
+    static func agents(from text: String) -> (started: Date?, hook: Bool, agents: [SubagentMeta]) {
         var lines = text.components(separatedBy: "\n")
-        let first = lines.isEmpty ? "" : lines.removeFirst()
-        let started = Double(first.trimmingCharacters(in: .whitespaces)).map { Date(timeIntervalSince1970: $0 - 5) }
+        let first = (lines.isEmpty ? "" : lines.removeFirst()).split(separator: " ")
+        let started = first.first.flatMap { Double($0) }.map { Date(timeIntervalSince1970: $0 - 5) }
         let metas = lines.compactMap { line -> SubagentMeta? in
             guard let space = line.firstIndex(of: " "), let t = Double(line[..<space]) else { return nil }
             return SubagentMeta(json: Data(line[line.index(after: space)...].utf8), at: Date(timeIntervalSince1970: t))
         }
-        return (started, metas)
+        return (started, first.contains("hook"), metas)
     }
 
     private func setCopy(_ path: String?) {
@@ -139,7 +172,11 @@ final class RemoteTalk {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         p.arguments = [ssh] + options + [Self.remoteCommand(target)]
-        p.standardInput = FileHandle.nullDevice
+        let into = Pipe()
+        // A server gone while something is being written is an error here,
+        // not a signal that ends Qeepl.
+        _ = fcntl(into.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        p.standardInput = into
         let out = Pipe(), err = Pipe()
         p.standardOutput = out
         p.standardError = err
@@ -153,15 +190,18 @@ final class RemoteTalk {
             if data.isEmpty { handle.readabilityHandler = nil; return }
             let messages = complaint.add(data)
             let agents = complaint.takeAgents()
-            guard !messages.isEmpty || agents != nil else { return }
+            let requests = complaint.takeRequests()
+            guard !messages.isEmpty || !requests.isEmpty || agents != nil else { return }
             DispatchQueue.main.async {
                 guard let self, self.process === p else { return }
                 if let agents {
                     let read = Self.agents(from: agents)
                     self.agents = read.agents
                     self.claudeStarted = read.started
+                    self.readsLink = read.hook
                 }
                 for m in messages { self.onMessage?(m) }
+                for r in requests { self.onRequest?(r) }
             }
         }
         p.terminationHandler = { [weak self] ended in
@@ -170,7 +210,9 @@ final class RemoteTalk {
         do {
             try p.run()
             process = p
+            input = into.fileHandleForWriting
             startedAt = Date()
+            if link != nil { sendLink() }
             Log.info("simple", "\(label) following Claude's file on \(target.connection.last ?? "?")")
         } catch {
             retryAt = Date().addingTimeInterval(Self.retryDelays.last ?? 300)
@@ -181,6 +223,7 @@ final class RemoteTalk {
     private func ended(_ ended: Process, saying: String) {
         guard ended === process else { return }
         process = nil
+        input = nil
         // A follower that ran a while had worked: a dropped network starts
         // the count again. One that dies at once (no key, no host) waits longer each time.
         failures = Date().timeIntervalSince(startedAt) > 60 ? 0 : failures + 1
@@ -193,19 +236,52 @@ final class RemoteTalk {
     /// The script on the server: every 2 s it finds the conversation and, when
     /// it is another file, prints `RS path LF` and the file's tail and what
     /// Claude adds to it. The dot on stderr finds a closed connection: the
-    /// shell gets SIGPIPE and takes its `tail` with it.
+    /// shell gets SIGPIPE and takes its `tail` with it. What Qeepl sends
+    /// comes on stdin, a line each: `link - base64`, `unlink - -` and
+    /// `reply NAME base64` for the note tool the script leaves in
+    /// ~/.qeepl/bin.
     static func remoteCommand(_ target: Target) -> String {
         let script = """
         c=${3:-$HOME/.claude}
         case $c in "~/"*) c=$HOME/${c#"~/"};; esac
-        cur=-; tp=; o=; lk=
+        cur=-; tp=; o=; lk=; in=; rd=
         if [ -n "$2" ]; then
-          o=$HOME/.qeepl/outbox/$2; lk=$HOME/.qeepl/link/$2.md
-          mkdir -p "$o" "$HOME/.qeepl/link"
-          if [ -n "$4" ]; then printf "%s\\n" "$4" > "$lk"; else rm -f "$lk"; fi
+          o=$HOME/.qeepl/outbox/$2; lk=$HOME/.qeepl/link/$2.md; in=$HOME/.qeepl/inbox/$2
+          rm -rf "$in" "$lk" "$lk".[0-9]*
+          mkdir -p "$o" "$in" "$HOME/.qeepl/link" "$HOME/.qeepl/bin"
+          printf "%s\\n" "$4" > "$HOME/.qeepl/bin/qeepl-note.$$" && chmod +x "$HOME/.qeepl/bin/qeepl-note.$$" \
+            && mv -f "$HOME/.qeepl/bin/qeepl-note.$$" "$HOME/.qeepl/bin/qeepl-note"
         fi
-        trap 'kill $tp 2>/dev/null; [ -n "$lk" ] && rm -f "$lk"' EXIT
+        trap 'kill $tp $rd 2>/dev/null; [ -n "$lk" ] && rm -f "$lk" "$lk.$$"' EXIT
         trap "exit" HUP INT TERM PIPE
+        exec 3<&0
+        if [ -n "$lk" ]; then
+          while IFS=" " read -r w n b <&3; do
+            case $w in
+              link) printf %s "$b" | base64 -d > "$lk.$$.new" && cp "$lk.$$.new" "$lk.$$" && mv -f "$lk.$$.new" "$lk";;
+              unlink) rm -f "$lk.$$" "$lk";;
+              reply) printf %s "$b" | base64 -d > "$in/$n.new" && mv -f "$in/$n.new" "$in/$n";;
+            esac
+          done &
+          rd=$!
+        fi
+        # What the agent left for Qeepl: words for a docked terminal (US) and
+        # requests of its note tool (FS, with the name the answer goes under).
+        post() {
+          [ -n "$o" ] || return 0
+          for m in "$o"/*; do
+            [ -f "$m" ] || continue
+            z=$(($(wc -c < "$m")))
+            case $m in
+              *.tmp) continue;;
+              *.note) [ $z -le 1500000 ] && printf "\\034%s %s\\n" "${m##*/}" "$(base64 < "$m" | tr -d "\\n")" >&2;;
+              *) [ $z -le 200000 ] && printf "\\037%s\\n" "$(base64 < "$m" | tr -d "\\n")" >&2;;
+            esac
+            rm -f "$m"
+          done
+        }
+        nap=0.5; naps=4
+        sleep $nap 2>/dev/null || { nap=1; naps=2; }
         under() {
           x=$1; n=0
           while [ "${x:-0}" -gt 1 ] && [ $n -lt 16 ]; do
@@ -237,15 +313,7 @@ final class RemoteTalk {
             if [ -n "$f" ]; then tail -c \(tailBytes) -F "$f" 2>/dev/null & tp=$!; fi
           fi
           # A follower before this one, ending, takes the note away with it.
-          [ -n "$4" ] && [ -n "$lk" ] && [ ! -f "$lk" ] && printf "%s\\n" "$4" > "$lk"
-          if [ -n "$o" ]; then
-            for m in "$o"/*; do
-              [ -f "$m" ] || continue
-              case $m in *.tmp) continue;; esac
-              [ $(($(wc -c < "$m"))) -le 200000 ] && printf "\\037%s\\n" "$(base64 < "$m" | tr -d "\\n")" >&2
-              rm -f "$m"
-            done
-          fi
+          [ -n "$lk" ] && [ -f "$lk.$$" ] && [ ! -f "$lk" ] && cp "$lk.$$" "$lk"
           # The agents still at work, any depth, from Claude's meta files.
           a=
           if [ -n "$f" ] && [ -d "${f%.jsonl}/subagents" ]; then
@@ -261,17 +329,19 @@ final class RemoteTalk {
             e=$(ps -o etimes= -p "$kp" 2>/dev/null | tr -d " ")
             case $e in ""|*[!0-9]*) ;; *) st=$(( $(date +%s) - e ));; esac
           fi
-          a="$st
+          hk=; grep -q qeepl-context.sh "$c/settings.json" 2>/dev/null && hk=" hook"
+          a="$st$hk
         $a"
           if [ "$a" != "$la" ]; then
             la=$a
             printf "\\035%s\\n" "$(printf "%s" "$a" | base64 | tr -d "\\n")" >&2
           fi
           printf . >&2
-          sleep 2
+          i=0
+          while [ $i -lt $naps ]; do post; sleep $nap; i=$((i+1)); done
         done
         """
-        return ["sh", "-c", script, "qeepl-talk", target.sessionID ?? "", target.tmuxSession ?? "", target.configDirectory ?? "", target.link ?? ""]
+        return ["sh", "-c", script, "qeepl-talk", target.sessionID ?? "", target.tmuxSession ?? "", target.configDirectory ?? "", ServerNotes.tool]
             .map(TerminalPane.shellQuote).joined(separator: " ")
     }
 
@@ -366,6 +436,7 @@ final class Complaint: @unchecked Sendable {
     private var frame: Data?
     private var frameKind: UInt8 = 0
     private var agents: String?
+    private var requests: [RemoteTalk.Request] = []
 
     /// Takes a chunk; gives back the messages that ended in it.
     func add(_ data: Data) -> [String] {
@@ -376,17 +447,27 @@ final class Complaint: @unchecked Sendable {
             if var f = frame {
                 if byte == 0x0A {
                     frame = nil
+                    var name = ""
+                    if frameKind == 0x1C, let space = f.firstIndex(of: UInt8(ascii: " ")) {
+                        name = String(decoding: f[..<space], as: UTF8.self)
+                        f = Data(f[(space + 1)...])
+                    }
                     let text = Data(base64Encoded: f).flatMap { String(data: $0, encoding: .utf8) }
                     if frameKind == 0x1D {
                         agents = text ?? ""
+                    } else if frameKind == 0x1C {
+                        // The name becomes a file there again: nothing but what the tool makes.
+                        if !name.isEmpty, name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }) {
+                            requests.append(.init(name: name, body: text ?? ""))
+                        }
                     } else if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         messages.append(text)
                     }
-                } else if f.count < 400_000 {
+                } else if f.count < 2_100_000 {
                     f.append(byte)
                     frame = f
                 }
-            } else if byte == 0x1F || byte == 0x1D {
+            } else if byte == 0x1F || byte == 0x1D || byte == 0x1C {
                 frame = Data()
                 frameKind = byte
             } else if byte != UInt8(ascii: ".") {
@@ -407,6 +488,15 @@ final class Complaint: @unchecked Sendable {
         let a = agents
         agents = nil
         return a
+    }
+
+    /// What the server's note tool asked since the last time, once.
+    func takeRequests() -> [RemoteTalk.Request] {
+        lock.lock()
+        defer { lock.unlock() }
+        let r = requests
+        requests = []
+        return r
     }
 
     var text: String {

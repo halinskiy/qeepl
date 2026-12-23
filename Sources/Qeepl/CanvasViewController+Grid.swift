@@ -11,7 +11,7 @@ extension CanvasViewController {
     /// Final frame of a new window: an asked-for frame lands in the nearest
     /// free cell (drop point, context menu, IPC); no frame means a
     /// cell next to the windows already there.
-    func gridFrame(_ proposed: NSRect?, kind: PaneKind, url: String? = nil,
+    func gridFrame(_ proposed: NSRect?, kind: PaneKind,
                    preserveFrame: Bool = false) -> NSRect {
         // Reopening is not a new placement. The saved geometry wins over
         // z-order, new grid preferences, overlaps and reconnecting mirrors.
@@ -21,7 +21,7 @@ extension CanvasViewController {
             let target = CanvasGrid.slot(nearest: CanvasWindowView.sanitizedFrame(proposed, kind: kind))
             return CanvasGrid.frame(CanvasGrid.nearestFree(to: target, taken: taken))
         }
-        let span = CanvasGrid.span(for: kind, url: url)
+        let span = CanvasGrid.span(for: kind)
         return CanvasGrid.frame(spawnSlot(span: span, taken: taken))
     }
 
@@ -369,36 +369,25 @@ extension CanvasViewController {
 
     /// Moves every window onto the grid (launch, gap change): each keeps its
     /// cells, conflicts take the nearest free ones.
-    func snapAllToGrid(fromGap old: CGFloat? = nil) {
-        var taken: [CanvasGrid.Slot] = []
-        let local = canvasWindows.filter { !$0.isMirror }
-        for w in local {
-            let s = CanvasGrid.nearestFree(to: CanvasGrid.slot(nearest: w.frame, gap: old ?? CanvasGrid.gap),
-                                           taken: taken)
-            taken.append(s)
-            setGridFrame(w, CanvasGrid.frame(s))
-        }
-    }
-
-    func setGridGap(_ gap: CGFloat) {
+    /// The gap is the same on both Macs (0.4.485): a change here goes to
+    /// the other Mac, which parts its own windows by the same cells; `at`
+    /// comes with the other Mac's change.
+    func setGridGap(_ gap: CGFloat, at: Double? = nil) {
         let old = CanvasGrid.gap
-        guard gap != old else { return }
+        let chosen = CanvasGrid.chosenGap
         CanvasGrid.gap = gap
+        if CanvasGrid.chosenGap != chosen {
+            DockMode.changedAt = at ?? Date().timeIntervalSince1970
+            if at == nil { RemoteClient.shared.dockModeChanged(); RemoteBridge.shared.dockModeChanged() }
+        }
+        // In Nodes mode the chosen gap waits under the wider one.
+        guard CanvasGrid.gap != old else { return }
+        regapQuietUntil = Date().addingTimeInterval(4)
         // Cells keep their index, so far from the world origin a few points
         // of gap move every window by thousands: the camera rides along with
-        // the window it looks at, which keeps its spot on screen.
-        let cam = camera()
-        let anchor = activeWindow ?? canvasWindows.min { a, b in
-            hypot(a.frame.midX - cam.center.x, a.frame.midY - cam.center.y)
-                < hypot(b.frame.midX - cam.center.x, b.frame.midY - cam.center.y)
-        }
-        let before = anchor?.frame.origin
-        snapAllToGrid(fromGap: old)
-        if let anchor, let before {
-            setCamera(center: CGPoint(x: cam.center.x + anchor.frame.minX - before.x,
-                                      y: cam.center.y + anchor.frame.minY - before.y),
-                      zoom: cam.zoom)
-        }
+        // the window it looks at, which keeps its spot on screen. Mirrors
+        // move here at once too (0.4.486), not when the other Mac's frames come.
+        regap(from: old, animated: false)
         Log.info("grid", "gap \(Int(old)) -> \(Int(gap))")
         Telemetry.shared.track("grid_gap", ["gap": Int(gap)])
     }

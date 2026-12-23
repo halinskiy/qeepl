@@ -19,6 +19,14 @@ final class QeeplApplication: NSApplication {
         MainActor.assumeIsolated { CanvasViewController.settleCursor(after: event) }
     }
 
+    /// ⌘C and ⌘X in a field AppKit copies from itself: the same toast.
+    override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {
+        guard action == #selector(NSText.copy(_:)) || action == #selector(NSText.cut(_:)) else {
+            return super.sendAction(action, to: target, from: sender)
+        }
+        return MainActor.assumeIsolated { CopyTarget.watching(cut: action == #selector(NSText.cut(_:))) { super.sendAction(action, to: target, from: sender) } }
+    }
+
     override func reportException(_ exception: NSException) {
         Telemetry.shared.noteException(exception)
         super.reportException(exception)

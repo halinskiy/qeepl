@@ -30,5 +30,10 @@ let package = Package(
             path: "Sources/qeeplctl",
             swiftSettings: [.swiftLanguageMode(.v5)]
         ),
+        .executableTarget(
+            name: "KeeperStarter",
+            path: "Sources/KeeperStarter",
+            swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
     ]
 )

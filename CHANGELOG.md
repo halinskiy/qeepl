@@ -2,6 +2,392 @@
 
 What's New in English. Each item starts with a short sentence about what changed for the person; earlier releases are in the Russian changelog only.
 
+## 0.4.508
+
+- A cleanup inside, Qeepl works as before. Code it no longer used is gone: the typing guess in mirrors of another Mac, the folded task list with Show more on the board, and two dozen functions nothing called. The app builds without compiler warnings.
+
+## 0.4.507
+
+- A sleeping window whose ssh the network cut wakes with the failure card too: the waking animation ends with "The connection to the server broke" and ssh's last words. Your own exit from a server is no failure.
+
+## 0.4.506
+
+- A sleeping window whose agent cannot come back wakes with the failure card: its waking animation plays, then shows why (the conversation is gone, or the agent ended when the window fell asleep) with Close window. Before, such a window woke as a bare shell with no word.
+
+## 0.4.505
+
+- When a terminal cannot come up, each waking animation ends in its own way: the moon dims to a red crescent, the auroras redden and fade, the waves draw back to a red strip, the letters redden and fall, the checklist puts a red cross on its step. The reason and Close window stand under the words. Orbit stays as it was.
+- The log names the window that makes a zoom out slow, so it can be fixed next.
+
+## 0.4.504
+
+- A toast rises from its pixels at once: it no longer shows itself for a moment and fades out before the pixels come.
+
+## 0.4.503
+
+- Qeepl no longer updates itself while the Mac is overloaded: it waits until the load calms down.
+- On a busy Mac Qeepl waits longer for the terminals it kept through a restart, so working agents are no longer started anew.
+- A terminal that is slow to start no longer shows "did not start" with Close window: the waking screen waits, and after a while the terminal itself shows.
+
+## 0.4.502
+
+- An agent's answer in Telegram goes away as soon as you write back to that agent; words to another agent leave it.
+- Words from Telegram reach the agent with a short [Telegram] mark instead of a long line of rules.
+- The toast's words stand closer to the tick and right in the middle of the capsule.
+
+## 0.4.501
+
+- The Telegram bot sends the agent's answer as text once it finishes the task you gave it from the phone: Got it takes the answer away, Write and Screenshot work as before.
+
+## 0.4.500
+
+- A terminal whose program cannot come up now says why: the loading ring turns red, the words become the reason, and one button closes the window.
+- Zooming no longer waits for the canvas's own drawing: it pauses while your fingers are on the trackpad.
+
+## 0.4.499
+
+- Toasts are a capsule of square pixels in a pale colour with dark words: the pixels rise out of the light, close up and fall back when the toast goes.
+- Docking shows a link in its toast, undocking the link pulled apart.
+
+## 0.4.498
+
+- Undocking says so with a short toast too, and a dock made on the other Mac's windows shows its toast where you clicked.
+- Docked agents hand a task over whole and answer it in one go; files of the other Mac are read there over ssh, not copied.
+
+## 0.4.497
+
+- A Claude that cannot start is no longer restarted over and over: at most three times in ten minutes, never in a locked window or without its conversation.
+
+## 0.4.496
+
+- A new Codex opens empty after it updates itself, not with an older conversation.
+- The simple view of Codex 0.180 follows the right conversation and shows its start-up choices whole.
+
+## 0.4.495
+
+- A note line no longer jumps while you type its first letter.
+- A window title is no longer cut short when it gets longer.
+
+## 0.4.494
+
+- Pasting a big picture into a terminal of the other Mac no longer stalls both Macs.
+
+## 0.4.493
+
+- Every task is on the board: no Show more or Collapse, the board scrolls.
+
+## 0.4.492
+
+- A window of the other Mac no longer jumps back after a swap.
+- In Default a link holds only while its windows touch: a pair apart is removed and draws no line.
+- Option+Delete deletes a word with Claude's box up over the conversation too.
+
+## 0.4.491
+
+- Toasts are short, and no toast is wider than 460 pt.
+
+## 0.4.490
+
+- The note board's For the agent tab is now called Notes, on the shared page too.
+
+## 0.4.489
+
+- Switching the docking mode is smoother, and the seam turns into a line both ways.
+- Back in Default, links between windows that do not touch are removed; Undo brings them back in Nodes.
+
+## 0.4.488
+
+- The toast on connecting to the other Mac is short: just its name.
+
+## 0.4.487
+
+- Switching the docking mode, a seam draws in to a drop and stretches into a line, and back, on a little spring.
+
+## 0.4.486
+
+- Windows of the other Mac no longer fly off for a moment when the docking mode changes.
+- The ends of a Nodes line grow under the pointer and can be carried to another terminal; let go over nothing, the link is removed.
+- The terminal a line is drawn to lights up.
+- A click on a line offers a cross that removes it.
+- The plus for a new line shows when zoomed much further out, and a line drawn to the edge of the screen moves the canvas.
+- Lines run down the middle of the gap and under the docking buttons.
+- Toasts stay 2 seconds longer, with no tooltip.
+
+## 0.4.485
+
+- The window gap is shared by both Macs as well.
+
+## 0.4.484
+
+- The docking mode is shared by both Macs: switching it on one switches the other, and both part their windows by the same cells.
+
+## 0.4.483
+
+- A click on a sent prompt's quote goes to the words it replied to and lights them a moment.
+
+## 0.4.482
+
+- Text copied from a Claude window keeps the empty line between paragraphs.
+- The docking mode Adjacent is now called Default.
+
+## 0.4.481
+
+- Nodes stays off while the other Mac's windows are on the canvas: they could end up far away from this Mac's windows.
+
+## 0.4.480
+
+- New docking mode, Nodes: link any two windows wherever they stand. Settings, Canvas, Docking.
+- In Nodes the windows move apart, and each link is a line through the gaps between them. Drag from the plus that appears beside a window's edge to another window.
+- Linked windows move one at a time in Nodes, and their lines follow.
+
+## 0.4.479
+
+- When Claude asks something before it loads a conversation ("Resume this conversation?"), the question shows in the window at once. The loading screen used to cover it.
+- Question cards show the whole question, not just its last line.
+
+## 0.4.478
+
+- Let a guest of a shared canvas type into a terminal: right-click the shared terminal and choose their name. One guest, one window, off until you allow it.
+- Their name stays in the window's header while they can type; click it to stop. It also ends when they leave, when your screen locks, or after 30 minutes without a key.
+- Codex limits under its box turn yellow, orange and red as they run out, like Claude's.
+
+## 0.4.477
+
+- A terminal that is waking up shows a loading screen with what it waits for, step 1 to 3, and it goes the moment the program is ready. Windows of your other Mac show it too. Esc takes it away.
+- Settings > Terminals: turn Loading Screen on or off, and pick one of eleven under Animation.
+
+## 0.4.476
+
+- A plain click on one of several selected windows ends the selection. Dragging a header still moves them all.
+- A file:/// address in an agent's answer opens with a click.
+
+## 0.4.475
+
+- Adding a window to a canvas you already share is called Add to Share now.
+
+## 0.4.474
+
+- Share a canvas window by window: right-click any window, notes too, and choose Share Window, then Share This Window Too on the others. They join the same link, no Select tool needed.
+
+## 0.4.473
+
+- Guests of a shared canvas can edit a note with you, if you let them: right-click a shared note and choose Let Guests Edit. They check off tasks, change the wording, answer and add tasks; answers and new tasks carry their name.
+- It is off for every note until you turn it on. Guests never see the Done archive or the notes for the agent, and the text before each change stays in the note's history.
+
+## 0.4.472
+
+- Sharing a canvas is on the right click now: Share Window on a window, Share 3 Windows on selected ones, Share Canvas… on the empty canvas. While it is shared, add a window or hide it from guests there too.
+- A right click on a window's header opens the same menu as inside the window.
+
+## 0.4.471
+
+- A comment left on a shared note's page reaches the note at once, and an edit reaches the page at once.
+- Qeepl no longer asks its servers by the clock: one quiet line instead of thousands of requests a day, with a daily ceiling.
+
+## 0.4.470
+
+- A shared note looks in the browser as it does in Qeepl: tabs, task cards, conversations and answers, in your colours.
+- Guests of a shared canvas scroll terminals and notes on their own, back through the whole history; your windows stay where they are.
+- Guests are counted by browser: a reload or a second tab is no longer another person.
+- The mark of a shared canvas is a small dot that tells its words under the pointer and when something changes.
+
+## 0.4.469
+
+- Share your canvas by link: File > Share Canvas shows the selected windows, or all of them, live in any browser. Guests look around, zoom and see everyone's pointers; they cannot type or change anything.
+- While a canvas is shared, a mark at the top left says so and counts the guests; click it to copy the link or stop.
+
+## 0.4.468
+
+- Sharing a note copies its link and offers Open right in the toast, without the long address.
+
+## 0.4.467
+
+- A Claude docked to a note waits for your answer by itself again (Claude Code 2.1.348 and newer): no extra step at the end of every turn and no "1 shell still running" under an idle agent.
+- A web page Claude opens shows as a plain step in the simple view, not as an agent that never finishes.
+
+## 0.4.466
+
+- The working dots run only while an agent works: not after the other Mac wakes up, and not for a command left running in the background.
+- Claude's limits stay in the status line: every window of a subscription knows them, on both Macs.
+
+## 0.4.465
+
+- A file of the other Mac whose copy is already here and unchanged opens at once instead of copying again.
+- Every button shows the pointer over it: white buttons turn grey under it.
+
+## 0.4.464
+
+- Copying a file from the other Mac or a server can be cancelled: the copying toast has a Cancel button.
+- Right-clicking a path of the other Mac's file offers Show in Finder for its copy on this Mac.
+
+## 0.4.463
+
+- A permission request cut to a small window no longer hides under the conversation: its command and question stay in sight.
+
+## 0.4.462
+
+- Claude Code's own lines ("∷ Conversation compacted") keep their mark on the same column as the dots and the dotted line.
+
+## 0.4.461
+
+- The button in a toast is the same white pill as What's New and lights up under the pointer.
+
+## 0.4.460
+
+- Claude's detailed transcript (ctrl+o) no longer shows the raw terminal in the simple view: the conversation stays, with a line that Esc goes back.
+- The words you reply to are lit in the theme's main hue, and the reply icon moves on hover.
+
+## 0.4.459
+
+- The status line names a Claude subscription by the account its profile is signed in to, as you named its preset, the same on both Macs.
+- Claude over ssh keeps the same room under its mode line as a Claude on this Mac.
+
+## 0.4.458
+
+- Replying: the words you answer stay lit while you write, a click on the quote over Claude's box takes you back to them, and no line of text shows under the quote any more.
+
+## 0.4.457
+
+- The simple view comes on in a session with a long name too: a name that fills the whole upper line of Claude's box no longer hides the box.
+- Windows of two Macs no longer stay on top of each other after a restart: of two sleeping windows on one spot, one gives way, so their texts no longer overlap and a drop there swaps again.
+- A terminal docked to a note of the other Mac undocks again: the note is found by its Mac, whichever of the two connections it came over.
+
+- A file Claude names on the other Mac or on a server opens with a click: the copy lands in Downloads/Qeepl and opens there, ready to send on.
+
+- A task folds back to its row once its poll is answered.
+
+- The notifications in the top left corner are off by default; Settings > Canvas > Notifications turns them on.
+
+## 0.4.456
+
+- In the simple view the first dot of "N steps" stands right over the dot of the step below it, where the dotted line starts.
+
+## 0.4.455
+
+- A board shows as many tasks as the window holds, new tasks included; before, the room for Show more stood empty and a seventh task left four in sight.
+- When the tasks do not fit, the last one in sight fades into the paper above Show more, so you can see there is more.
+- The highlight under the pointer no longer sticks: a task kept its cross long after the pointer left.
+
+## 0.4.454
+
+- Any task on a board can be deleted by its circle: with the pointer on the task, the circle turns into a cross, and a click on it deletes the task.
+- It works on every tab, Later and Done included; Undo in the notice or ⌘Z brings the task back.
+
+## 0.4.453
+
+- The Solid background has wallpapers: eleven blurred pictures and ten plain shades, in Settings > Wallpaper.
+- Your own picture can be the background too: press Add Picture… or drop a file on the tiles, then set Blur and Dim.
+- On a light wallpaper sleeping windows get denser, and the texts and the plus on the canvas turn dark, so everything stays readable.
+- A wallpaper costs the Mac nothing: it is one still picture, not a live blur of your desktop.
+
+## 0.4.452
+
+- A notice at the bottom is as wide as its words, and it stretches smoothly when the next one takes its place.
+
+## 0.4.451
+
+- ⌘X says "Cut", not "Copied", and words that could not be taken out say "Copied".
+- Every other notice was checked against what really happens: docking names the agent that stands there, and "click Allow" shows only when the other Mac is really asking.
+- An answer that did not reach the shared page goes again with Try Again in the notice.
+- Several notes closed at once give one notice, and Undo brings back all of them.
+- A picture that could not be copied says so.
+
+## 0.4.450
+
+- Quitting Qeepl from the Dock no longer ends your terminals and the agents in them.
+- On an overloaded Mac Qeepl waits for its terminals instead of starting new ones over them.
+- A terminal connected over ssh comes back by itself whatever cut it off, unless you left it yourself.
+- Claude's words never fold into "N steps" any more: only what it did does.
+- A message with a Reply quote goes with the quote however long Claude takes, and "Sending…" shows while it is on its way.
+- Docked windows no longer run away when the Mac misses the release of the mouse button. Esc puts back the windows in your hand.
+- The cross and the check in a task's circle are sharp at every zoom.
+- One heavy command at a time: an agent's build waits for another agent's, so the Mac stays usable.
+- A task name cut with "…" shows whole in a tooltip: rest the pointer on it.
+- The time bar of a task in work keeps its colour past the estimate.
+- The Telegram bot no longer says "Not connected" while Qeepl runs.
+
+## 0.4.449
+
+- Every copy says whether it worked: "Copied" at the bottom, or an error when the words did not reach the clipboard.
+- A double click and a drag select whole words to the end, even while Claude writes, and selected words stay selected when the conversation grows.
+- A right click on a link lights the whole link and offers Copy Link first, everywhere; a path to a file has Copy Path.
+- A long message in a task can be selected and copied without opening it.
+- The reply line of a task wraps and grows with your words, and the caret stands where you clicked. Shift+Return makes a new line. The caret, the selection and an unsent answer live through other windows, the agent's writing and an update.
+- A task with a poll opens without a jump: the question stays in sight.
+- The circle of a task that could not be done turns white with a black cross when the pointer is anywhere on its card.
+
+## 0.4.448
+
+- Qeepl no longer freezes while its windows open after a start: their conversations are read in the background, the windows on the screen first.
+- A file found for a name in a conversation lays out only that conversation, not every window's: after a start there were hundreds of them.
+- A sleeping window shows its conversation even when its turn comes late; some kept the plain terminal screen after a start.
+- While a conversation is being read, its window says "Reading the conversation…" instead of showing the old terminal screen.
+- A terminal that goes away before its shell has ended no longer keeps a processor core busy until Qeepl quits.
+- A task that could not be done closes by its cross: the red circle turns white under the pointer and a click removes the task with its conversation. Undo or ⌘Z brings it back; a click elsewhere on the row still opens it.
+- The weekly and the 5-hour limit under Claude's box take the same shades as "ctx": yellow from half, red from 85%.
+
+## 0.4.447
+
+- Qeepl no longer crashes when the pointer rests on a task's circle or on its dots in a note.
+- A new terminal and a new note look alike, as the tasks of a note: a tab with the number of presets or closed notes, the main button in the theme's second color, then cards. The archive's search stands to the right of the tab.
+- The chosen card brightens its edge and its words, under the pointer or the arrows, instead of a colored fill.
+- Terminal is the first card, over the presets; Enter still starts the first preset at once.
+- A long list scrolls smoothly with Option and fades at the bottom when there is more.
+
+## 0.4.446
+
+- A click on the empty part of a terminal stays in that window: after /clear the right button opened the canvas's card there instead of the terminal's, and the left one went through to the canvas.
+- A terminal with Claude on a server (ssh) docks to a note and works in it, next to a Claude on this Mac: it reads the note, adds and closes tasks, asks you, and gets your answers.
+- "ctx" under Claude's box shows in color how full the conversation is: yellow from half, red near the limit.
+- "ctx 0%" no longer shows up after a restart or a compaction, when Claude simply has not counted yet.
+- Ctrl+Enter gets a prompt past a compaction that lost its connection, and starts a stuck /compact again.
+- Claude in Qeepl's terminals notices a lost request after one minute instead of three and asks again.
+- The lists in a new terminal and a new note scroll only with Option, and their main row takes the theme's second color.
+- The blurred spots of color in a note's corners are gone.
+
+## 0.4.445
+
+- Terminals no longer lose access to Downloads, Desktop and Documents after Qeepl updates.
+- Terminals that already lost it repair themselves: once the agent rests and nothing is typed, the window gets a new shell and the agent its conversation back.
+- Claude's working line ("Waiting for API response" and the like) can be selected and copied when Qeepl shows it as one row, with the part behind the "…".
+- While Claude compacts the conversation, a queued prompt says it goes right after that: Claude takes no ctrl+enter until then.
+
+## 0.4.444
+
+- Claude Code 2.1.346's panels (/help, /config, /status and the rest) show under the conversation in the simple view again instead of taking over the whole window.
+- A command typed while Claude works shows as Claude ran it ("/model" for "/mod" picked from its list, without the grey "[model]" hint) and with Claude's word on it ("Set effort level to high", "Kept model as Opus 5.5").
+- The workflows Claude runs show in the simple view: a line when one starts, and while it works "Waiting for 1 workflow to finish" with how many of its agents are done.
+- "Waiting for N agents to finish" shows only once Claude's own turn is over.
+
+## 0.4.443
+
+- The simple view no longer shows command output, errors and file paths under the steps; only plain-word lines stay between messages (a background command finished, the conversation was compacted, the recap).
+- The agents Claude starts show in the simple view: a line when each one starts and finishes, and while they work, a list of them under the conversation with "Waiting for 2 agents to finish".
+
+## 0.4.442
+
+- The simple view shows what Claude Code prints in a plain terminal: what each step gave back under it ("⎿ Error: Exit code 1", the first output lines, "Wrote 12 lines"), a background command finishing, the conversation being compacted, the recap and a Stop hook's problem.
+- Each of Claude's steps shows once: a copy of every request Claude Code 2.1.34x keeps in its file no longer adds a second step.
+- The count of jobs in a window's header no longer counts the git watchers Claude Code leaves behind; an idle window showed "13".
+
+## 0.4.441
+
+- Commands typed with "!" show in the simple view as in a plain terminal: while one waits in Claude's queue and while it runs.
+
+## 0.4.440
+
+- A Reply in a window with Claude on a server shows your words under the quote right away, not only the quote.
+- Text copied from the conversation pastes as Claude wrote it: one space after a list number and an empty line before the next paragraph, no wide gaps in Telegram.
+
+## 0.4.439
+
+- The star of the recommended poll option is in the theme's color again; the option itself stays gray. More and Less only brighten their edge under the pointer.
+
+## 0.4.438
+
+- Terminal in the new terminal's preset picker and New note in the note picker go a shade darker under the pointer.
+- The option the agent recommends in a note's poll is gray like the others, with a star in place of the circle. More and Less have no fill, so they don't blend in with the options.
+
 ## 0.4.437
 
 - Reply's quote and Claude's "✻" line over it go down with the conversation when you scroll back, instead of staying on the window's bottom with the words scrolling under them.

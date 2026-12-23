@@ -76,6 +76,8 @@ enum CleanCopy {
         var lines = markdown.components(separatedBy: "\n").map { line -> String in
             var l = line
             if let r = l.range(of: #"^\s{0,3}#{1,6}\s+"#, options: .regularExpression) { l.removeSubrange(r) }
+            // A quote's mark: its words as they read (21.12).
+            if let r = l.range(of: #"^\s{0,3}>\s?"#, options: .regularExpression) { l.removeSubrange(r) }
             return l.replacingOccurrences(of: "**", with: "")
                 .replacingOccurrences(of: "__", with: "")
                 .replacingOccurrences(of: "`", with: "")

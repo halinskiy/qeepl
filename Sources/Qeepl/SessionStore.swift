@@ -58,12 +58,22 @@ private struct ProfilesMeta: Codable {
 /// canvas is `profile-<id>.json` in the same format the old single
 /// `session.json` used.
 final class SessionStore {
+    /// A test run that did not say where to write never gets the person's
+    /// own session: a test class without the shared base left two notes in it (14.12).
+    static let testsDirectory: URL? = {
+        guard PtyKeeper.underTests else { return nil }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("qeepl-tests-\(ProcessInfo.processInfo.processIdentifier)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }()
+
     static var directory: URL {
         // Test copies point this elsewhere so they never touch the real
         // session or socket (`QEEPL_SUPPORT_DIR=/tmp/... open Qeepl.app`).
         if let override = ProcessInfo.processInfo.environment["QEEPL_SUPPORT_DIR"] {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        if let tests = testsDirectory { return tests }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Qeepl", isDirectory: true)
     }

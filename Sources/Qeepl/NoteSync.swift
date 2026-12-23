@@ -418,10 +418,15 @@ final class NoteSync {
         let w = controller.addNote(text: m.pane.text, frame: m.window.frame, focus: false,
                                    color: m.pane.colorId, preserveFrame: true, created: m.pane.createdAt)
         Log.warn("notesync", "note \(m.id.prefix(8)) is gone on its Mac; the unsent edits stay here as \(w.id.prefix(8))")
-        Toast.shared.show(L("\u{201C}%@\u{201D} was closed on the other Mac: your edits stay here as a new note", "\(w.title)"), kind: .info, duration: 6)
+        Toast.shared.show(L("Your edits kept as a new note", "\(w.title)"), kind: .info, duration: 6)
     }
 
     // MARK: - Mirror actions (from the canvas)
+
+    /// A regap moved this copy here (0.4.486): remember where, send nothing.
+    func mirrorSettled(_ w: CanvasWindowView) {
+        if let m = mirror(for: w) { mirrorChanged(m) }
+    }
 
     func mirrorFrameChanged(_ w: CanvasWindowView) {
         guard !applyingOwnerFrame, let m = mirror(for: w) else { return }
@@ -469,11 +474,13 @@ final class NoteSync {
         m.flush()
         if let ch = m.channel {
             ch.op("close", ["id": m.id])
-            Toast.shared.show(L("Note archived on %@", "\(p.name)"), kind: .success, duration: 3)
+            // An empty note has nothing for the archive there.
+            let empty = m.pane.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            Toast.shared.show(empty ? L("Note closed on %@", p.name) : L("Note archived on %@", p.name), kind: .success, duration: 3)
         } else {
             p.notes[m.id]?.closePending = true
             p.save(now: true)
-            Toast.shared.show(L("%@ is away: the note closes there when it is back", "\(p.name)"), kind: .info, duration: 4)
+            Toast.shared.show(L("%@ is away: closes later", "\(p.name)"), kind: .info, duration: 4)
         }
         removeMirror(m)
     }
@@ -808,10 +815,6 @@ final class NoteSync {
 
     // MARK: - Wire forms
 
-    static func wire(_ e: NoteJournal.Entry) -> [String: Any] {
-        ["t": e.t.timeIntervalSince1970, "source": e.source, "text": e.text]
-    }
-
     /// A history version; a patch is applied to `previous` (the version
     /// before it). Nil when it cannot be read.
     static func entry(_ d: [String: Any], previous: String?) -> NoteJournal.Entry? {
@@ -925,6 +928,7 @@ final class NoteSync {
                 own.frame = rect
                 applyingPeerFrame = nil
             } else if let m = mirrors[id] {
+                if controller?.holdRegapFrame(m.window, rect) == true { return }
                 applyingOwnerFrame = true
                 m.window.noteRemoteDrag(msg)
                 // Exactly where the owner has it (0.4.140): one canvas on both Macs.

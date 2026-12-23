@@ -150,7 +150,6 @@ enum CodexSessions {
         let here = open.filter { cwd(ofRollout: $0) == wanted }
         guard !here.isEmpty else { return nil }
         let raw = text()
-        let screen = squeeze(raw)
         // The prompts as Codex shows them: "› words", cut to the width of the
         // window ("…") or wrapped onto the rows under it. A prompt matches
         // when one of them starts it.
@@ -162,9 +161,12 @@ enum CodexSessions {
             return words.count >= 6 ? words : nil
         }
         // The conversation's name is in the line under the box, also when the
-        // prompt has scrolled away.
+        // prompt has scrolled away. Only there: Codex 0.180's Command Center
+        // ("← for agents") lists every conversation by name, and a fresh Codex
+        // took "Lota Helper" from that list for its own (23.12).
+        let status = squeeze(statusLine(raw))
         let matching = here.filter { path in
-            if let name = threadName(ofRollout: path).map(squeeze), name.count >= 6, screen.contains(name) { return true }
+            if let name = threadName(ofRollout: path).map(squeeze), name.count >= 6, status.contains(name) { return true }
             return lastPrompts(path).contains { prompt in
                 let whole = squeeze(prompt)
                 return shown.contains { whole.hasPrefix($0) }
@@ -175,6 +177,15 @@ enum CodexSessions {
     }
 
     private static func lastPrompts(_ path: String) -> [String] { CodexTranscript.lastPrompts(path: path) }
+
+    /// The rows under Codex's last input box: model, folder, the
+    /// conversation's name (wrapped onto the next row when long).
+    static func statusLine(_ raw: String) -> String {
+        let rows = raw.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        guard let box = rows.lastIndex(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("›") }) else { return "" }
+        let under = rows[(box + 1)...].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return under.prefix(2).joined(separator: "\n")
+    }
 
     /// The name Codex gave the conversation ("Explain why the sky is blue"),
     /// from its `session_index.jsonl` next to the sessions folder.
@@ -266,7 +277,7 @@ enum CodexScreen {
             let row = rows[i]
             if row.hasPrefix("›") {
                 let rest = row.dropFirst().trimmingCharacters(in: .whitespaces)
-                if isOption(rest) { return .none }
+                if isOption(rest) || isChoice(rows, at: i) { return .none }
                 let boxTop = top(rows, box: i)
                 return .input(top: min(boxTop, popupTop(rows, box: i) ?? boxTop))
             }
@@ -299,6 +310,16 @@ enum CodexScreen {
             k -= 1
         }
         return picked ? start : nil
+    }
+
+    /// Codex 0.180's choices without numbers ("Your 2026 Codex Recap",
+    /// "› Watch now", "Don't ask again for 2026", then "↑↓ choose · enter
+    /// select · esc dismiss"): a menu, not the box. The plain terminal shows
+    /// it whole (23.12: the view took "› Watch now" for a typed prompt).
+    static func isChoice(_ rows: [String], at box: Int) -> Bool {
+        let typed = rows[box].dropFirst().trimmingCharacters(in: .whitespaces)
+        if let first = typed.first, "/@$".contains(first) { return false }
+        return rows[(box + 1)..<min(rows.count, box + 6)].contains { $0.contains("enter select") && $0.contains("esc dismiss") }
     }
 
     /// "1. Trust and continue": a numbered choice.
@@ -410,6 +431,19 @@ enum CodexLimits {
         }
         return parts.joined(separator: " · ")
     }
+
+    /// The line with its limits in the colors of Claude's (`Palette.usageInk`);
+    /// the day in brackets stays quiet, as there.
+    static func painted(model: String, status: ClaudeStatus?, font: NSFont, ink: NSColor, light: Bool) -> NSMutableAttributedString {
+        let words = line(model: model, status: status)
+        let out = NSMutableAttributedString(string: words, attributes: [.font: font, .foregroundColor: ink])
+        for (label, percent) in [("5h", status?.fiveHour), ("wk", status?.week)] {
+            guard let percent, let color = Palette.usageInk(percent)?.on(light: light) else { continue }
+            let r = (words as NSString).range(of: " · \(label) \(percent)%", options: .backwards)
+            if r.location != NSNotFound { out.addAttribute(.foregroundColor, value: color, range: NSRange(location: r.location + 3, length: r.length - 3)) }
+        }
+        return out
+    }
 }
 
 /// Codex's own lines under its box ("← for agents · ? for shortcuts",
@@ -475,7 +509,7 @@ final class CodexFooterView: NSView {
 }
 
 /// The line's words: selected and copied as shown; typing goes to Codex.
-final class CodexFooterText: NSTextView {
+final class CodexFooterText: PickableTextView {
     weak var terminal: NSView?
 
     override func mouseDown(with event: NSEvent) {

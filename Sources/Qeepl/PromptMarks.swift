@@ -120,7 +120,6 @@ final class PromptMarksView: NSView, CursorProviding {
         addSubview(pinned)
         flash.opacity = 0
         layer?.addSublayer(flash)
-        rail.owner = self
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                        owner: self, userInfo: nil))
     }
@@ -233,8 +232,6 @@ final class PromptMarksView: NSView, CursorProviding {
         guard let terminal, totalLines > rows else { return 0 }
         return Int((terminal.scrollPosition * Double(totalLines - rows)).rounded())
     }
-
-    var atEnd: Bool { (terminal?.scrollPosition ?? 1) >= 0.999 || totalLines <= rows }
 
     // MARK: Events
 
@@ -472,7 +469,6 @@ final class PromptMarksView: NSView, CursorProviding {
 final class PromptRailView: NSView {
     /// The person is scrolling: the ticks show solid.
     var bright = false { didSet { if bright != oldValue { needsDisplay = true } } }
-    weak var owner: PromptMarksView?
     var marks: [PromptMark] = [] { didSet { if marks != oldValue { needsDisplay = true } } }
     var totalLines = 0 { didSet { if totalLines != oldValue { needsDisplay = true } } }
     var hovered: Int? { didSet { if hovered != oldValue { needsDisplay = true } } }
@@ -500,7 +496,6 @@ final class PromptRailView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     static let inset: CGFloat = 6
-    static let strip: CGFloat = 16
 
     /// A row's height on the track: inside the knob exactly while that row
     /// is on screen.

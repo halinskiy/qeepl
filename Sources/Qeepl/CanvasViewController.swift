@@ -37,6 +37,11 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     /// Tests: sees each window as it is attached (and announced to clients).
     var onWindowAttachedForTests: ((CanvasWindowView) -> Void)?
     let grid = GridBackdropView()
+    /// The ground of the Solid canvas (Wallpaper.swift): what is on it and the one being made.
+    let wallpaperMaker = WallpaperMaker()
+    var groundShown: Wallpaper?
+    var groundKey = ""
+    var groundIsLight = false
     /// Canvas text lives here, always ABOVE every window: the layer stays the
     /// last subview of the world, and window raises insert below it.
     let textLayer = TextLayerView()
@@ -48,6 +53,25 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     /// The plus whose card is open: it stays with its card.
     var cellPlusCardSlot: CanvasGrid.Slot?
     var links: [TerminalLink] = []
+    /// Linked windows moved since the links were last judged: only their
+    /// links can come apart (a link made in Nodes mode survives going back
+    /// to Adjacent until one of its windows moves).
+    var movedLinkWindows: Set<String> = []
+    /// The windows part or close up for a docking mode: no link comes apart.
+    var regapping = false
+    /// A docking mode's regap is under way (its animation).
+    var regapAnimating = false
+    /// Windows of both Macs settle after a docking mode change (the other
+    /// Mac's arrive a moment later): nobody gives way until then.
+    var regapQuietUntil = Date.distantPast
+    /// Mirrors that part along with this Mac's own windows during a regap:
+    /// the other Mac's frames for them wait (`regapHeld`) and land as the
+    /// animation's end, so they never trail the camera.
+    var regapMoving: Set<String> = []
+    var regapHeld: [String: NSRect] = [:]
+    /// The regap's time (0...1) and way while it runs: the link layer
+    /// morphs seams into lines and back by it (0.4.487).
+    var regapMorph: (t: CGFloat, toNodes: Bool)?
     /// Pairs with a window of the other Mac that is away for now (0.4.144):
     /// saved with the session, docked again when that window is back.
     var dormantLinks: [(link: TerminalLink, since: Date)] = []
@@ -66,6 +90,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     /// Docked pairs on the Mac this one mirrors (0.4.126), in mirror ids;
     /// never saved, the host owns them.
     var remoteLinks: [TerminalLink] = []
+    /// Docks and undocks this Mac asked the other Mac for, waiting for their toast.
+    var askedDocks: [(link: TerminalLink, docks: Bool, at: Date)] = []
     /// A mirror overlap check is queued (`scheduleMirrorOverlapCheck`).
     var overlapCheckScheduled = false
     /// Terminals here docked to a terminal of the Mac connected to this one
@@ -87,6 +113,9 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     lazy var settingsPanel = SettingsPanel(frame: .zero)
     lazy var memoryWatch: MemoryWatch = { let m = MemoryWatch(); m.controller = self; return m }()
     let snapOverlay = GuideOverlayView()
+    /// The canvas by link (0.4.469).
+    let guestPointers = GuestPointersView()
+    let sharePill = CanvasSharePill()
     let minimap = MinimapView()
     let toolbar = ToolbarView()
     let notificationHistory = NotificationHistoryView(frame: .zero)
@@ -360,6 +389,7 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
             self?.notificationHistory.setNotices(NotificationHistory.shared.notices)
         }
         view.addSubview(notificationHistory)
+        notificationHistory.isHidden = !CanvasChrome.showsNotifications
 
         quitProgress.frame = NSRect(x: 0, y: 0, width: view.bounds.width, height: 3)
         quitProgress.autoresizingMask = [.width, .maxYMargin]
@@ -371,7 +401,6 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         windowSearch.onClose = { [weak self] in self?.closeWindowSearch() }
         view.addSubview(windowSearch)
         notePicker.onChoose = { [weak self] in self?.finishNotePicker($0) }
-        notePicker.onResize = { [weak self] in self?.layoutNotePicker() }
 
         animator.controller = self
         control.controller = self
@@ -387,6 +416,7 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.25
             toolbar.animator().setFrameOrigin(toolbarOrigin())
+            placeSharePill()
         }
         // A banner that comes while Settings is open stays under the panel.
         if settingsPanel.isOpen, settingsPanel.superview === view {
@@ -399,11 +429,11 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         minimap.setFrameOrigin(NSPoint(x: view.bounds.width - minimap.frame.width - 14,
                                        y: 14))
         toolbar.setFrameOrigin(toolbarOrigin())
+        placeSharePill()
         notificationHistory.setFrameSize(NSSize(width: min(376, view.bounds.width), height: view.bounds.height))
         layoutAskDeck()
         windowSearch.frame = NSRect(x: max(10, (view.bounds.width - 460) / 2), y: view.bounds.height - 60,
                                     width: min(460, max(240, view.bounds.width - 20)), height: 44)
-        layoutNotePicker()
         updateGrid()
     }
 
@@ -439,7 +469,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
             self.scheduleSessionSave()
             return comments.map(\.id)
         }
-        NoteShare.shared.startPolling()
+        NoteShare.shared.listen()
+        setupCanvasShare()
         startRestingPictures()
         startMotionPictures()
         CloudflareShare.redeployIfNeeded()
@@ -451,6 +482,7 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
                                                name: NSWindow.didResignKeyNotification,
                                                object: nil)
         installEventMonitors()
+        StallWatch.install()
     }
 
     @objc private func windowResignedKey(_ note: Notification) {
@@ -705,6 +737,7 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         if !detached.isEmpty { Log.info("app", "\(detached.count) terminal(s) stay running for the next Qeepl") }
         persistScrollbacks(sync: true)
         NoteJournal.shared.flushAll()
+        BoardDrafts.shared.flush()
         noteSync.flush()
         session.save(snapshot())
         for w in canvasWindows where !detached.contains(w.id) {
@@ -735,7 +768,7 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         return Camera(center: CGPoint(x: b.midX, y: b.midY), zoom: scrollView.magnification)
     }
 
-    func setCamera(center: CGPoint, zoom: CGFloat, fromAnimator: Bool = false) {
+    func setCamera(center: CGPoint, zoom: CGFloat) {
         let z = max(scrollView.minMagnification, min(scrollView.maxMagnification, zoom))
         commitLens()
         if abs(scrollView.magnification - z) > 0.00001 {
@@ -869,11 +902,21 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     var edgePanTimer: Timer?
     var edgePanVelocity = CGVector.zero
     weak var edgePanWindow: CanvasWindowView?
+    /// A line drawn to the edge (Nodes, 0.4.486) rides the pan like a window.
+    var edgePanFollow: (() -> Void)?
+    /// The camera before the edge pan of the drag going on.
+    var edgePanStart: NSPoint?
+    /// Looks after the drag going on (`watchDrag`).
+    var dragWatch: Timer?
+    weak var watchedDrag: CanvasWindowView?
+    /// Since when the button is up with no mouse-up come.
+    var buttonUpSince: Date?
 
     private var cursorRectsWork: DispatchWorkItem?
     private var cursorRectsZoom: CGFloat = 0
 
     func updateDetail() {
+        let stallMark = StallWatch.begin("detail"); defer { StallWatch.end(stallMark) }
         // Resize grips are sized on screen, so their cursor rects follow the
         // zoom; refreshed once the camera rests, not every frame.
         if scrollView.magnification != cursorRectsZoom {
@@ -905,13 +948,18 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         applyDetailWhenStill()
     }
 
+    /// Main-thread time sleep and waking at the threshold take a frame.
+    static let detailBudget: CFTimeInterval = 0.008
+
     private func applyDetailWhenStill() {
+        let stallMark = StallWatch.begin("detail-still"); defer { StallWatch.end(stallMark) }
         guard !detailQueue.isEmpty, !detailWorkQueued else { return }
         detailWorkQueued = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in
             guard let self else { return }
             self.detailWorkQueued = false
-            if self.lens != nil || Date().timeIntervalSince(self.cameraMovedAt) < 0.3 { return self.applyDetailWhenStill() }
+            if self.lens != nil || Date().timeIntervalSince(self.cameraMovedAt) < 0.3
+                || !RestWork.mayRun(keys: false) { return self.applyDetailWhenStill() }
             let seen = self.scrollView.contentView.bounds
             let middle = NSPoint(x: seen.midX, y: seen.midY)
             self.detailQueue.removeAll { $0.value == nil || $0.value?.lowDetail == self.lowDetail }
@@ -919,8 +967,15 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
                 guard let a = $0.value, let b = $1.value else { return false }
                 return hypot(a.frame.midX - middle.x, a.frame.midY - middle.y) < hypot(b.frame.midX - middle.x, b.frame.midY - middle.y)
             }
-            for _ in 0..<2 where !self.detailQueue.isEmpty {
-                self.detailQueue.removeFirst().value?.lowDetail = self.lowDetail
+            // As many a frame as fit in `detailBudget`, at least one: a locked
+            // window only changes its layer, one falling asleep draws its
+            // terminal (till 23.12 two a frame, whatever they cost).
+            RestWork.run {
+                let start = CACurrentMediaTime()
+                while !self.detailQueue.isEmpty {
+                    self.detailQueue.removeFirst().value?.lowDetail = self.lowDetail
+                    if CACurrentMediaTime() - start > Self.detailBudget { break }
+                }
             }
             self.applyDetailWhenStill()
         }
@@ -1070,6 +1125,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         pane.onAgentEvent = { [weak w] e in
             w?.applyHookEvent(event: e["hook_event_name"] as? String ?? "", tool: e["tool_name"] as? String ?? "",
                               type: e["notification_type"] as? String ?? "", message: e["message"] as? String)
+            // Its turn on the server ended: its spinners in a docked note stop.
+            if let w, ["Stop", "SessionEnd"].contains(e["hook_event_name"] as? String ?? "") { w.controller?.stopSpinners(of: w.id) }
         }
         // Claude Code and Codex tell their state themselves (OSC 7501, 0.4.204).
         pane.onProgramStatus = { [weak w] state, kind, message in
@@ -1340,6 +1397,24 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         }
     }
 
+    /// A plain click on a window of a selection of several ends it (20.12: it
+    /// stayed lit until a click outside it). Inside the window at once. Its
+    /// header, and all of it with the Select tool, also carries the group:
+    /// there the click ends it on the release, unless the windows were moved.
+    func plainPress(on w: CanvasWindowView, header: Bool) {
+        guard w.isSelected else { return }
+        guard header || tool == .select else { return endSelection(clicked: w) }
+        DispatchQueue.main.async { [weak self, weak w] in
+            // What the window holds took the press: no drag, no release to wait for.
+            if let self, let w, !w.isBeingMoved { self.endSelection(clicked: w) }
+        }
+    }
+
+    /// With the Select tool the clicked window stays selected, alone.
+    func endSelection(clicked w: CanvasWindowView) {
+        for s in canvasWindows where s.isSelected && !(tool == .select && s === w) { s.isSelected = false }
+    }
+
     /// Click on empty canvas: no window is highlighted any more, so two-finger
     /// scrolling pans everywhere instead of scrolling the last terminal.
     func deselectAll() {
@@ -1455,10 +1530,23 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     /// are mirrored to remote subscribers, a dragged mirror moves its host
     /// window; session autosave is already debounced elsewhere.
     func canvasWindowFrameDidChange(_ w: CanvasWindowView) {
+        // A regap moves every window each frame: the minimap and the links
+        // are redrawn once per frame by the regap itself (0.4.489: here, once
+        // per window, the animation stuttered on a full canvas).
+        if regapping {
+            if w.isParked {
+                let vis = scrollView.contentView.bounds
+                if w.frame.intersects(vis.insetBy(dx: -vis.width, dy: -vis.height)) { w.isParked = false }
+            }
+            return
+        }
         minimap.contentChanged()
         if links.contains(where: { $0.has(w.id) }) {
             linkLayer.refresh()
-            scheduleLinkValidation()
+            if !regapping {
+                movedLinkWindows.insert(w.id)
+                scheduleLinkValidation()
+            }
         } else if remoteLinks.contains(where: { $0.has(w.id) }) {
             linkLayer.refresh()
         }
@@ -1520,33 +1608,44 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
             Log.info("window", "close \(targets.count) selected windows")
             Telemetry.shared.track("close_selected", ["windows": targets.count])
         }
-        for w in targets { closeWindowInteractively(w) }
+        let archived = targets.filter { closeWindowInteractively($0, tells: targets.count == 1) }.map(\.id)
+        // Each note told of itself alone, and Undo brought back only the last.
+        if targets.count > 1, !archived.isEmpty { tellArchived(archived) }
     }
 
     /// Red dot / Cmd+W. A note with text goes to the archive (0.4.93) and
     /// comes back with Option+Cmd+N, so closing no longer asks. Only when the
     /// archive cannot be written does the old warning return: one slip of
     /// the hand once deleted a real note.
-    func closeWindowInteractively(_ w: CanvasWindowView) {
+    /// True when a note of this Mac went to the archive.
+    @discardableResult
+    func closeWindowInteractively(_ w: CanvasWindowView, tells: Bool = true) -> Bool {
         if w.kind == .note, !w.isNoteMirror, let pane = w.contentPane as? NotePane,
            !pane.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if archiveNote(w) {
-                let id = w.id
                 closeWindow(w, archive: false)
-                Toast.shared.show(L("Note archived. \u{2325}\u{2318}N brings it back"), kind: .success, duration: 5,
-                                  button: ToastButton(title: L("Undo")) { [weak self] in self?.reopenClosed(id: id) })
-                return
+                if tells { tellArchived([w.id]) }
+                return true
             }
             let alert = NSAlert()
             alert.messageText = L("Close the note “%@”?", w.title)
             alert.informativeText = L("The archive could not be saved, so its text is deleted with it.")
             alert.addButton(withTitle: L("Close Note"))
             alert.addButton(withTitle: L("Cancel"))
-            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            guard alert.runModal() == .alertFirstButtonReturn else { return false }
             closeWindow(w, archive: false)
-            return
+            return false
         }
         closeWindow(w)
+        return false
+    }
+
+    private func tellArchived(_ ids: [String]) {
+        let words = ids.count == 1 ? L("Note archived. \u{2325}\u{2318}N brings it back")
+            : L("%d notes archived", ids.count)
+        Toast.shared.show(words, kind: .success, duration: 5, button: ToastButton(title: L("Undo")) { [weak self] in
+            for id in ids { self?.reopenClosed(id: id) }
+        })
     }
 
     /// Clears the whole canvas after an explicit confirmation: terminals kill

@@ -76,7 +76,16 @@ final class HeaderChip: NSView {
     }
 
     /// Its width closed: a circle, or the battery.
-    var closedWidth: CGFloat { battery == nil ? Self.size : Self.batteryWidth }
+    var closedWidth: CGFloat { staysOpen ? openWidth : battery == nil ? Self.size : Self.batteryWidth }
+
+    /// Always with its words, the pointer changes nothing: a guest who can
+    /// type here is named all the time.
+    var staysOpen = false {
+        didSet {
+            label.alphaValue = staysOpen ? 1 : 0
+            superview?.needsLayout = true
+        }
+    }
 
     private func showGlyph() {
         batteryGlyph.isHidden = battery == nil
@@ -189,7 +198,7 @@ final class HeaderChip: NSView {
     }
 
     func setOpen(_ open: Bool) {
-        guard open != isOpen else { return }
+        guard open != isOpen, !staysOpen else { return }
         isOpen = open
         layer?.zPosition = open ? 10 : 0
         // The icon tells what the chip is about as it opens: the check is written

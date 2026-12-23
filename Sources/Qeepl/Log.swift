@@ -14,6 +14,7 @@ enum Log {
         if let override = ProcessInfo.processInfo.environment["QEEPL_SUPPORT_DIR"] {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        if let tests = SessionStore.testsDirectory { return tests }
         let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Logs/Qeepl", isDirectory: true)
     }()

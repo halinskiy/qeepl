@@ -149,7 +149,7 @@ extension CanvasViewController {
 
     @objc func reopenClosedWindowAction(_ sender: Any?) { reopenClosedWindow() }
 
-    private func applyFrames(_ frames: [String: NSRect]) {
+    func applyFrames(_ frames: [String: NSRect]) {
         for (id, f) in frames {
             guard let w = canvasWindows.first(where: { $0.id == id && !$0.isClosing }) else { continue }
             setGridFrame(w, f)

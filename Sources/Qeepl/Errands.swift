@@ -226,8 +226,11 @@ extension CanvasViewController {
         ["pnpm", "build"], ["pnpm", "test"], ["pnpm", "run", "build"], ["pnpm", "run", "test"],
         ["yarn", "build"], ["yarn", "test"], ["yarn", "run", "build"], ["yarn", "run", "test"],
         ["cargo", "build"], ["cargo", "test"], ["gradle"], ["./gradlew"], ["gradlew"],
-        ["make"], ["docker", "build"],
+        ["make"], ["docker", "build"], ["playwright", "test"], ["npx", "playwright"],
+        ["./scripts/build-app.sh"], ["./scripts/release.sh"],
     ]
+    /// Say how the command after them runs, not what runs.
+    private static let runners: Set<String> = ["sudo", "env", "time", "nice", "exec", "taskpolicy", "caffeinate", "nohup", "timeout", "arch"]
     static let heavyRepeatPasses: TimeInterval = 600
     private static var heavyHeldAt: [String: Date] = [:]
     static func resetHeavyHolds() { heavyHeldAt = [:] }
@@ -247,8 +250,14 @@ extension CanvasViewController {
         for part in unquoted.components(separatedBy: separators) {
             var words = part.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
             // Leading VAR=value, sudo, env, time, nice don't change what runs.
-            while let w = words.first, w.contains("=") && !w.hasPrefix("-") || ["sudo", "env", "time", "nice", "exec"].contains(w) {
+            while let w = words.first, w.contains("=") && !w.hasPrefix("-") || runners.contains(w) {
                 words.removeFirst()
+                guard runners.contains(w) else { continue }
+                // Its own options: `taskpolicy -c utility`, `nice -n 10`, `timeout 600`.
+                while let o = words.first, o.hasPrefix("-") || o.first?.isNumber == true {
+                    words.removeFirst()
+                    if ["-c", "-n", "-t", "-w"].contains(o), words.first?.hasPrefix("-") == false { words.removeFirst() }
+                }
             }
             guard !words.isEmpty else { continue }
             for pattern in heavyCommands where words.count >= pattern.count {
@@ -267,15 +276,19 @@ extension CanvasViewController {
     /// run; the agent decides whether it can go there. The same command
     /// again within 10 minutes passes: the agent judged it must run here.
     func holdHeavyStep(_ request: [String: Any], terminal id: String, now: Date = Date()) -> [String: Any]? {
-        guard (request["tool"] as? String) == "Bash", (request["subagent"] as? Bool) != true,
-              (request["mode"] as? String) != "plan" else { return nil }
+        guard (request["tool"] as? String) == "Bash", (request["mode"] as? String) != "plan" else { return nil }
         let command = ((request["input"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let heavy = Self.heavyStep(in: command) else { return nil }
+        let (here, other) = Self.loadSource?() ?? (MacLoad.measure(agentsWorking: agentsWorkingHere), RemoteClient.shared.hostLoad)
+        // No other Mac to send it to: it takes its turn here (subagents too).
+        guard let other, other.perCore < 1, other.availableBytes >= 3 << 30 else {
+            return holdForTurn(command: command, heavy: heavy, terminal: id, now: now)
+        }
+        guard (request["subagent"] as? Bool) != true else { return nil }
         let key = id + "\u{1F}" + command
         Self.heavyHeldAt = Self.heavyHeldAt.filter { now.timeIntervalSince($0.value) < Self.heavyRepeatPasses }
         if Self.heavyHeldAt[key] != nil { return nil }
-        let (here, other) = Self.loadSource?() ?? (MacLoad.measure(agentsWorking: agentsWorkingHere), RemoteClient.shared.hostLoad)
-        guard Self.overloaded(here: here, other: other), let other else { return nil }
+        guard Self.overloaded(here: here, other: other) else { return nil }
         Self.heavyHeldAt[key] = now
         func gb(_ b: UInt64) -> String { String(format: "%.1f GB", Double(b) / 1_073_741_824) }
         Log.info("errand", "\(id.prefix(8)): held heavy step `\(heavy)` on an overloaded Mac (load \(here.load1))")

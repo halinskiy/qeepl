@@ -9,6 +9,14 @@ import SwiftTerm
 
 /// Claude's bottom on the screen.
 enum ClaudeScreen {
+    /// Claude shows its detailed transcript (ctrl+o, ctrl+r in older Claude):
+    /// no box, every tool's output, and keys do nothing but Esc.
+    /// Its line is the last Claude draws, with blank rows under it.
+    static func isTranscript(_ screen: [String]) -> Bool {
+        screen.lazy.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.reversed().prefix(3)
+            .contains { $0.hasPrefix("Showing detailed transcript") }
+    }
+
     /// Claude has quit under its last box: it says goodbye with "Resume this
     /// session with:" and the shell's prompt follows, the old box above.
     static func quitBelow(_ screen: [String], from top: Int) -> Bool {
@@ -32,8 +40,14 @@ enum ClaudeScreen {
     /// The marks Claude puts before its "Doodling…" word while it works.
     static let spinners: Set<Character> = ["·", "✢", "✳", "✶", "✻", "✽", "*", "∗"]
 
+    /// A rule of Claude's box. In a named session the upper one carries the
+    /// name at its right end ("──── Metagistics ─"); a name as wide as the
+    /// window leaves no rule in front of it (" Раскладка, заявись. … ─",
+    /// /branch names sessions with the whole first prompt). Read only by its
+    /// "──", such a box was never found and the simple view stayed off (17.12).
     static func isRule(_ row: String) -> Bool {
-        row.trimmingCharacters(in: .whitespaces).hasPrefix("──")
+        let t = row.trimmingCharacters(in: .whitespaces)
+        return t.hasPrefix("──") || (t.count >= 8 && t.hasSuffix(" ─"))
     }
 
     static func bottom(_ rows: [String]) -> Bottom {
@@ -89,11 +103,15 @@ enum ClaudeScreen {
 
     /// The last line of a panel of Claude's: its keys, ending in "Esc to …"
     /// ("Esc to cancel", "Esc to close", "Esc to go back"; every panel of
-    /// Claude Code 2.1.340 recorded in `Fixtures/ClaudePanels`).
+    /// Claude Code 2.1.340 recorded in `Fixtures/ClaudePanels`). Claude Code
+    /// 2.1.346 writes them small ("esc to close"): matched with a capital
+    /// only, every panel gave the whole window to the raw terminal (12.12).
     static func isPanelHint(_ row: String) -> Bool {
         let line = row.trimmingCharacters(in: .whitespaces)
-        if panelHints.contains(where: { line.contains($0) }) { return true }
-        guard let r = line.range(of: "Esc to ", options: .backwards) else { return false }
+        // Small, it ends the line, as Claude's keys do: agy writes "esc to
+        // cancel   auto · Gemini …" under its box, and that is no panel.
+        if panelHints.contains(where: { line.contains($0) || line.lowercased().hasSuffix($0.lowercased()) }) { return true }
+        guard let r = line.range(of: "Esc to ", options: [.backwards, .caseInsensitive]) else { return false }
         let tail = line[r.upperBound...]
         return !tail.isEmpty && tail.count <= 12 && tail.allSatisfy { $0.isLetter || $0 == " " }
     }
@@ -202,7 +220,37 @@ enum ClaudeScreen {
             if isSpinner(rows[j]) { return queuedTop(rows, above: j) }
             j -= 1
         }
-        return panelTop(rows, aboveBox: top) ?? top
+        return panelTop(rows, aboveBox: top) ?? runningCommandTop(rows, aboveBox: top) ?? top
+    }
+
+    /// A "!" command the person runs stands right above Claude's box while
+    /// it runs, with no spinner of Claude's: "! git push", "⎿  Running… (2s)",
+    /// "(ctrl+b twice to run in background)". It stays the terminal: Claude's
+    /// file has it only once it is done, and the view covered it with the
+    /// conversation, so a command typed seemed lost (11.12, Kostya: "не
+    /// показало в чате команды которые я вводил через !").
+    static func runningCommandTop(_ rows: [String], aboveBox top: Int) -> Int? {
+        var k = top - 1
+        while k >= 0, top - k <= 4 {
+            let line = rows[k].trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("⎿"), line.contains("Running…") {
+                var p = k - 1
+                while p >= 0, k - p <= 30, !isCommandStart(rows[p]) { p -= 1 }
+                return p >= 0 && isCommandStart(rows[p]) ? p : nil
+            }
+            k -= 1
+        }
+        return nil
+    }
+
+    /// The first row of a "!" command as Claude shows it, from the left.
+    static func isCommandStart(_ row: String) -> Bool {
+        row.hasPrefix("! ") && row.count > 2
+    }
+
+    /// The first row of a prompt or a "!" command waiting in Claude's queue.
+    static func isQueuedStart(_ row: String) -> Bool {
+        row.hasPrefix("❯") || isCommandStart(row)
     }
 
     /// Words of the last line of a panel Claude opens over its box ("/usage",
@@ -234,9 +282,11 @@ enum ClaudeScreen {
             guard k >= 0 else { break }
             let line = rows[k].trimmingCharacters(in: .whitespaces)
             guard line.hasPrefix("⎿"), line.contains("Queued") else { break }
+            // A "!" command waits as "! git push" (11.12: read only as "❯",
+            // the view covered it and the command seemed lost).
             var p = k - 1
-            while p >= 0, !rows[p].hasPrefix("❯"), k - p < 40 { p -= 1 }
-            guard p >= 0, rows[p].hasPrefix("❯") else { break }
+            while p >= 0, !isQueuedStart(rows[p]), k - p < 40 { p -= 1 }
+            guard p >= 0, isQueuedStart(rows[p]) else { break }
             top = p
             k = p - 1
         }
@@ -258,6 +308,9 @@ enum ClaudeScreen {
             if rows[k].hasPrefix("❯") {
                 if let current { prompts.append(current) }
                 current = String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
+            } else if isCommandStart(rows[k]) {
+                if let current { prompts.append(current) }
+                current = "! " + String(line.dropFirst()).trimmingCharacters(in: .whitespaces)
             } else if line.hasPrefix("⎿") {
                 if let c = current { prompts.append(c) }
                 current = nil
@@ -325,6 +378,57 @@ enum ClaudeScreen {
             if head.split(separator: " ").count <= 3, word[word.index(after: end)...].hasPrefix(" (") { return true }
         }
         return apiWaits.contains { word.contains($0) }
+    }
+
+    /// Claude is compacting the conversation: its working line says so, or,
+    /// while that request waits for the API, the line under it ("⎿
+    /// Compacting at auto window (400k tokens) · /autocompact to configure").
+    static func isCompacting(_ rows: [String]) -> Bool {
+        guard let rule = ruleRow(rows) else { return false }
+        var j = rule - 1
+        while j >= 0, rule - j <= 80 {
+            if isSpinner(rows[j]) {
+                return rows[j].contains("Compacting") || rows[(j + 1)..<rule].contains {
+                    let line = $0.trimmingCharacters(in: .whitespaces)
+                    return line.hasPrefix("⎿") && line.contains("Compacting at ")
+                }
+            }
+            j -= 1
+        }
+        return false
+    }
+
+    /// Claude's line says a request got nothing back yet: it waits for the
+    /// API by its own words, or compacts for `patience` seconds without a
+    /// token (one that goes on counts them: "(4s · ↓ 313 tokens)").
+    static func unanswered(_ rows: [String]) -> Bool {
+        guard let rule = ruleRow(rows) else { return false }
+        for j in stride(from: rule - 1, through: max(0, rule - 80), by: -1) where isSpinner(rows[j]) {
+            let line = rows[j]
+            if apiWaits.contains(where: { line.contains($0) }) { return true }
+            guard line.contains("Compacting"), !line.contains("token") else { return false }
+            return (seconds(in: line) ?? 0) >= patience
+        }
+        return false
+    }
+    static let patience = 20
+
+    /// "(16s" and "(1m 23s" of Claude's line.
+    static func seconds(in line: String) -> Int? {
+        guard let open = line.range(of: " (") else { return nil }
+        var total: Int?
+        for word in line[open.upperBound...].prefix(while: { $0 != "·" && $0 != ")" }).split(separator: " ") {
+            guard let unit = word.last, let n = Int(word.dropLast()), let k = ["s": 1, "m": 60, "h": 3600][String(unit)] else { break }
+            total = (total ?? 0) + n * k
+        }
+        return total
+    }
+
+    /// The command Claude is on: the last "❯ /…" over its line.
+    static func lastCommand(_ rows: [String]) -> String? {
+        guard let rule = ruleRow(rows), let row = rows[..<rule].last(where: { $0.hasPrefix("❯ ") }) else { return nil }
+        let words = row.dropFirst(2).trimmingCharacters(in: .whitespaces)
+        return words.hasPrefix("/") ? words.components(separatedBy: " ").first : nil
     }
 
     /// Claude Code 2.1.33x's lines in the spinner's place while a request
@@ -420,6 +524,9 @@ struct SimpleTurn: Equatable {
     var doneAt: Date?
     /// Sent while Claude works: waiting in its queue, read off the screen.
     var queued = false
+    /// Queued while Claude compacts the conversation: it goes after that,
+    /// and "send now" does nothing until then.
+    var afterCompact = false
     /// Pictures pasted with the prompt (keys in SimpleImages).
     var images: [String] = []
     /// Stopped with Esc: "Interrupted" in place of "Done in".
@@ -433,6 +540,15 @@ struct SimpleTurn: Equatable {
     /// The program is starting again (a thaw, a restore): "Starting Claude…"
     /// under the conversation while it prints the old one before its box.
     var starting: String?
+    /// Claude shows its detailed transcript: the view stays over it and says
+    /// how to go back.
+    var transcript = false
+    /// The conversation is still being read from its file: "Reading the
+    /// conversation…" until it is here.
+    var reading = false
+    /// Return was pressed and the words still stand in Claude's box: it runs
+    /// its hooks before it takes them, seconds on a busy Mac. "Sending…".
+    var sending = false
     /// A command Claude Code ran by itself ("/context", "! ls") and what it
     /// printed: no Claude in it, no "Done in".
     var local = false
@@ -446,6 +562,36 @@ struct SimpleTurn: Equatable {
     /// Claude's words the prompt replies to: drawn over the prompt's words
     /// as the reply bar over Claude's box showed them.
     var quote: String?
+    /// Claude Code's own lines among the notes (by index), with their mark:
+    /// "⏺ Background command … completed", "∷ Stop hook reported a problem" (12.12).
+    var events: [Int: String] = [:]
+    /// A turn opened by Claude Code's own line, not a prompt (a background
+    /// command that finished, "∷ Conversation compacted"): its mark; the
+    /// line is `prompt`.
+    var event: String?
+
+    /// Claude's agents at work now (`SubagentLog`), on the latest turn only:
+    /// listed under it, as Claude Code lists them under its box (12.12).
+    var agents: [SubagentLog.Agent] = []
+
+    /// The note is Claude's words, not a tool call nor Claude Code's line.
+    func isWords(_ i: Int) -> Bool { !tools.contains(i) && events[i] == nil }
+
+    /// A tool call's step; one that starts an agent is a line in sight,
+    /// "⏺ Agent "Check the logs" started", as Claude Code shows it (12.12:
+    /// it was one of the folded steps and nothing told an agent went off).
+    mutating func addStep(_ doing: String, agent: Bool, workflow: Bool = false) {
+        if workflow {
+            notes.append(L("Workflow \"%@\" started", doing))
+            events[notes.count - 1] = ClaudeEvents.task
+        } else if agent {
+            notes.append(L("Agent \"%@\" started", doing))
+            events[notes.count - 1] = ClaudeEvents.task
+        } else {
+            notes.append(doing)
+            tools.insert(notes.count - 1)
+        }
+    }
 }
 
 /// Reply on the simple view (0.4.419): the words quoted wait over Claude's
@@ -458,6 +604,34 @@ enum ReplyQuote {
     static let markBytes = Array(mark.utf8)
     /// Longer quotes are cut: the hook's text has to stay small.
     static let limit = 6000
+
+    /// Whether the quote belongs to this prompt. Claude runs the same hook
+    /// for its own notices and for what other agents type, so the words that
+    /// stood in the box at Return have to be in the prompt. The box can lag
+    /// behind the keys (or show a paste as "[Pasted text #1]"): with nothing
+    /// to compare, a moment ago is enough, unless the prompt is no person's.
+    static func belongs(typed: String, prompt: String?, age: TimeInterval) -> Bool {
+        guard let prompt else { return age < 60 }
+        var parts: [String] = []
+        var rest = typed[...]
+        while let tag = rest.range(of: #"\[(Image|Pasted text|\.\.\.Truncated)[^\]]*\]"#, options: .regularExpression) {
+            parts.append(String(rest[..<tag.lowerBound]))
+            rest = rest[tag.upperBound...]
+        }
+        parts.append(String(rest))
+        let letters = parts.map { String(CleanCopy.skeleton(Array($0)).chars) }.filter { !$0.isEmpty }
+        guard !letters.isEmpty else {
+            let start = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let notice = (start.hasPrefix("<") && !start.hasPrefix("<pasted_content")) || start.hasPrefix("[from ")
+            return age < 60 && !notice
+        }
+        var said = String(CleanCopy.skeleton(Array(prompt)).chars)[...]
+        for part in letters {
+            guard let at = said.range(of: part) else { return false }
+            said = said[at.upperBound...]
+        }
+        return true
+    }
 
     static func context(_ words: String) -> String {
         var quoted = words.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -557,6 +731,28 @@ enum SimpleTranscript {
                 if let last = out.indices.last, !out[last].local { out[last].quote = quote }
                 continue
             }
+            // Claude Code's own line (12.12): inside the turn it came in, or
+            // between turns on its own. One that wakes Claude (a background
+            // command finished) opens the turn of what Claude says next.
+            if let glyph = m.event {
+                quiet = nil
+                placed = nil
+                if let last = out.indices.last, !ended.contains(last), !out[last].local {
+                    out[last].notes.append(m.text)
+                    out[last].events[out[last].notes.count - 1] = glyph
+                } else {
+                    flushHeld()
+                    var turn = SimpleTurn(prompt: m.text, at: m.at)
+                    turn.event = glyph
+                    if !m.wakes {
+                        turn.answer = ""
+                        turn.doneAt = m.at
+                    }
+                    out.append(turn)
+                    if !m.wakes { ended.insert(out.count - 1) }
+                }
+                continue
+            }
             if m.local {
                 if m.user {
                     var turn = SimpleTurn(prompt: m.text, at: m.at)
@@ -610,8 +806,7 @@ enum SimpleTranscript {
                 // stood under Claude's words and the next one took its place,
                 // and what Claude did in a turn could not be looked back at).
                 if mark == .tool, let doing = m.doing, let last = out.indices.last, !ended.contains(last), !out[last].local {
-                    out[last].notes.append(doing)
-                    out[last].tools.insert(out[last].notes.count - 1)
+                    out[last].addStep(doing, agent: m.agentCall, workflow: m.workflowCall)
                 }
                 sinceTool = []
                 continue
@@ -694,10 +889,7 @@ enum SimpleTranscript {
                 // Words with a tool call in the same record are a step, and the call another.
                 else if m.mark == .tool {
                     sinceTool = []
-                    if let doing = m.doing {
-                        out[out.count - 1].notes.append(doing)
-                        out[out.count - 1].tools.insert(out[out.count - 1].notes.count - 1)
-                    }
+                    if let doing = m.doing { out[out.count - 1].addStep(doing, agent: m.agentCall, workflow: m.workflowCall) }
                 } else { sinceTool.append(words) }
             }
         }
@@ -706,10 +898,11 @@ enum SimpleTranscript {
         flushHeld()
         for k in out.indices where !out[k].local && (marked ? ended.contains(k) : (k < open || !working)) {
             // The answer is Claude's last words, even with a tool call after them.
-            if out[k].answer == nil, let w = out[k].notes.indices.last(where: { !out[k].tools.contains($0) }) {
+            if out[k].answer == nil, let w = out[k].notes.indices.last(where: { out[k].isWords($0) }) {
                 out[k].answer = out[k].notes.remove(at: w)
                 out[k].said = Set(out[k].said.compactMap { $0 == w ? nil : ($0 > w ? $0 - 1 : $0) })
                 out[k].tools = Set(out[k].tools.map { $0 > w ? $0 - 1 : $0 })
+                out[k].events = Dictionary(uniqueKeysWithValues: out[k].events.compactMap { $0.key == w ? nil : ($0.key > w ? $0.key - 1 : $0.key, $0.value) })
             }
             // Ended without a word (30.11: Codex told "no need to answer"
             // wrote an empty answer): its Done line still says it was taken
@@ -766,9 +959,13 @@ extension SimpleTranscript {
             if m.question { d["k"] = true }
             if let mark = m.mark { d["m"] = mark.rawValue }
             if let doing = m.doing { d["w"] = doing }
+            if m.agentCall { d["ag"] = true }
+            if m.workflowCall { d["wf"] = true }
             if m.local { d["l"] = true }
             if let parent = m.parent { d["p"] = parent }
             if let quote = m.quote { d["r"] = quote }
+            if let event = m.event { d["v"] = event }
+            if m.wakes { d["wk"] = true }
             return d
         }
     }
@@ -784,9 +981,13 @@ extension SimpleTranscript {
             m.question = d["k"] as? Bool ?? false
             m.mark = (d["m"] as? String).flatMap(ClaudeTranscript.Message.Mark.init(rawValue:))
             m.doing = d["w"] as? String
+            m.agentCall = d["ag"] as? Bool ?? false
+            m.workflowCall = d["wf"] as? Bool ?? false
             m.local = d["l"] as? Bool ?? false
             m.parent = d["p"] as? String
             m.quote = d["r"] as? String
+            m.event = d["v"] as? String
+            m.wakes = d["wk"] as? Bool ?? false
             return m
         }
     }
@@ -804,7 +1005,7 @@ final class TranscriptFollower {
     private(set) var queued: [String] = []
     private static let queueMark = Array("\"queue-operation\"".utf8)
 
-    private func applyQueue(_ bytes: ArraySlice<UInt8>) {
+    private static func applyQueue(_ bytes: ArraySlice<UInt8>, to queued: inout [String]) {
         for line in bytes.split(separator: 0x0A, omittingEmptySubsequences: true) where Self.contains(line, Self.queueMark) {
             guard let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                   let op = obj["operation"] as? String, let content = obj["content"] as? String else { continue }
@@ -826,13 +1027,60 @@ final class TranscriptFollower {
     static let maxBack: UInt64 = 48_000_000
     static let chunk: UInt64 = 4_000_000
 
+    /// Two at a time: thirty windows coming back at once would take every core.
+    private static let readers: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "qeepl.conversations"
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    /// A file up to this size is read on the spot (tests move it).
+    static var readAtOnce: UInt64 = 1_000_000
+    private var reading: (path: String, id: Int)?
+    private var readings = 0
+    /// The end of the file is on its way from another thread: `messages` are
+    /// still what they were before.
+    var isReading: Bool { reading != nil }
+
+    /// As `follow`, with the long first read of a file off the main thread.
+    /// Finding thirteen prompts takes up to 48 MB of it: read where the canvas
+    /// is drawn, the windows of a starting Qeepl held the Air for half a
+    /// minute (14.12). False while the file is being read; `ready` comes on
+    /// the main thread after it. A window in sight goes `first`.
+    func follow(_ path: String, first: Bool, ready: @escaping () -> Void) -> Bool {
+        if reading?.path == path { return false }
+        reading = nil
+        guard let size = Self.size(of: path) else { return true }
+        guard path != self.path || size < offset, size > Self.readAtOnce else { follow(path); return true }
+        readings += 1
+        let id = readings
+        reading = (path, id)
+        let work = BlockOperation { [weak self] in
+            let tail = Self.readTail(path, size: size)
+            DispatchQueue.main.async {
+                // Another file since: this one is nobody's any more.
+                guard let self, self.reading?.id == id else { return }
+                self.reading = nil
+                self.take(tail, of: path)
+                ready()
+            }
+        }
+        if first { work.queuePriority = .high }
+        Self.readers.addOperation(work)
+        return false
+    }
+
+    private static func size(of path: String) -> UInt64? {
+        ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.uint64Value
+    }
+
     /// True when new messages came in.
     @discardableResult
     func follow(_ path: String) -> Bool {
-        guard let size = ((try? FileManager.default.attributesOfItem(atPath: path))?[.size] as? NSNumber)?.uint64Value else { return false }
+        guard let size = Self.size(of: path) else { return false }
         if path != self.path || size < offset {
-            self.path = path
-            loadTail(path, size: size)
+            take(Self.readTail(path, size: size), of: path)
             return true
         }
         guard size > offset, let h = FileHandle(forReadingAtPath: path) else { return false }
@@ -844,27 +1092,40 @@ final class TranscriptFollower {
         guard let newline = chunk.lastIndex(of: 0x0A) else { rest = Data(chunk); return false }
         rest = Data(chunk[(newline + 1)...])
         let found = Self.parse(chunk[..<newline], agy: AgySessions.isTranscript(path))
-        applyQueue(chunk[..<newline])
+        Self.applyQueue(chunk[..<newline], to: &queued)
         messages += found
         if messages.count > 4000 { messages.removeFirst(messages.count - 3000) }
         return !found.isEmpty
     }
 
-    /// The last prompts and answers, read back from the end in chunks.
-    private func loadTail(_ path: String, size: UInt64) {
-        messages = []
-        queued = []
+    private struct Tail {
+        var messages: [ClaudeTranscript.Message] = []
+        var queued: [String] = []
+        /// Read up to here: the end of the last whole line.
+        var offset: UInt64
+    }
+
+    private func take(_ tail: Tail, of path: String) {
+        self.path = path
         rest = Data()
-        offset = size
-        guard let h = FileHandle(forReadingAtPath: path) else { return }
+        offset = tail.offset
+        queued = tail.queued
+        messages = tail.messages
+    }
+
+    /// The last prompts and answers, read back from the end in chunks. On any thread.
+    private static func readTail(_ path: String, size: UInt64) -> Tail {
+        var tail = Tail(offset: size)
+        guard let h = FileHandle(forReadingAtPath: path) else { return tail }
         defer { try? h.close() }
-        var collected: [ClaudeTranscript.Message] = []
+        let agy = AgySessions.isTranscript(path)
+        var chunks: [[ClaudeTranscript.Message]] = []
         var prompts = 0
         var upper = size
         var carry: [UInt8] = []
         var first = true
-        while upper > 0, prompts < Self.wantPrompts, size - upper < Self.maxBack {
-            let lower = upper > Self.chunk ? upper - Self.chunk : 0
+        while upper > 0, prompts < wantPrompts, size - upper < maxBack {
+            let lower = upper > chunk ? upper - chunk : 0
             do { try h.seek(toOffset: lower) } catch { break }
             guard let read = try? h.read(upToCount: Int(upper - lower)) else { break }
             var bytes = [UInt8](read) + carry
@@ -872,10 +1133,10 @@ final class TranscriptFollower {
                 // Only whole lines; the one still being written comes with follow().
                 first = false
                 if let nl = bytes.lastIndex(of: 0x0A) {
-                    offset = lower + UInt64(nl + 1)
+                    tail.offset = lower + UInt64(nl + 1)
                     bytes = Array(bytes[...nl])
                 } else {
-                    offset = lower
+                    tail.offset = lower
                     bytes = []
                 }
             }
@@ -886,14 +1147,16 @@ final class TranscriptFollower {
             } else {
                 carry = []
             }
-            let found = Self.parse(bytes[...], agy: AgySessions.isTranscript(path))
+            // Pictures decoded on the way go with each chunk.
+            let found = autoreleasepool { parse(bytes[...], agy: agy) }
             // The queue is recent: the newest chunk holds what still waits.
-            if upper == size { applyQueue(bytes[...]) }
-            collected.insert(contentsOf: found, at: 0)
+            if upper == size { applyQueue(bytes[...], to: &tail.queued) }
+            chunks.append(found)
             prompts += found.filter(\.user).count
             upper = lower
         }
-        messages = collected
+        tail.messages = chunks.reversed().flatMap { $0 }
+        return tail
     }
 
     /// Lines of the file as messages; a tool's result (often a screenshot,
@@ -904,12 +1167,14 @@ final class TranscriptFollower {
     private static let sidechain = Array("\"isSidechain\":true".utf8)
     private static let toolUse = Array("\"type\":\"tool_use\"".utf8)
     private static let textPart = Array("\"type\":\"text\"".utf8)
+    private static let thinkingPart = Array("\"type\":\"thinking\"".utf8)
     private static let askTool = Array("\"name\":\"AskUserQuestion\"".utf8)
 
     /// Claude writes the hook's record with its kind near the start, as
     /// `{"parentUuid":…,"attachment":{"type":"hook_additional_context",…`.
     private static let attachmentMark = Array("\"hook_additional_context\"".utf8)
     private static let codexEvent = Array("\"type\":\"event_msg\"".utf8)
+    private static let apiRequest = Array("{\"type\":\"api-request".utf8)
     private static let codexItem = Array("\"type\":\"response_item\"".utf8)
 
     static func parse(_ bytes: ArraySlice<UInt8>, agy: Bool = false) -> [ClaudeTranscript.Message] {
@@ -952,13 +1217,19 @@ final class TranscriptFollower {
             // the same record before it are a step too.
             if contains(line.prefix(600), assistantMark), !contains(line.prefix(300), sidechain), contains(line, toolUse) {
                 let doing = ClaudeToolLabel.label(line: line)
-                guard contains(line, textPart), var m = ClaudeTranscript.message(line: String(decoding: line, as: UTF8.self), images: true) else {
+                let agent = ClaudeToolLabel.startsAgent(line: line)
+                let workflow = agent ? nil : ClaudeToolLabel.startsWorkflow(line: line)
+                guard contains(line, textPart) || contains(line, thinkingPart), var m = ClaudeTranscript.message(line: String(decoding: line, as: UTF8.self), images: true) else {
                     var m = ClaudeTranscript.Message(user: false, text: "", mark: .tool)
-                    m.doing = doing
+                    m.doing = workflow ?? doing
+                    m.agentCall = agent
+                    m.workflowCall = workflow != nil
                     return m
                 }
                 m.mark = .tool
-                m.doing = doing
+                m.doing = workflow ?? doing
+                m.agentCall = agent
+                m.workflowCall = workflow != nil
                 return m
             }
             if line.count < 4000, contains(line, turnEnd),
@@ -972,6 +1243,10 @@ final class TranscriptFollower {
             return ClaudeTranscript.message(line: String(decoding: line, as: UTF8.self), images: true)
         }
         return bytes.split(separator: 0x0A, omittingEmptySubsequences: true).flatMap { line -> [ClaudeTranscript.Message] in
+            // Claude Code 2.1.34x keeps a copy of each request's messages
+            // ("api-request-blob"): a tool call in it is not a call of its
+            // own (12.12: every step stood twice).
+            if contains(line.prefix(40), apiRequest) { return [] }
             // Claude's question (01.12): its words, not a step. Claude cuts a
             // long question to the window's height on the screen; read here,
             // the simple view has it whole.
@@ -979,19 +1254,20 @@ final class TranscriptFollower {
                let asked = ClaudeTranscript.question(line: String(decoding: line, as: UTF8.self)) {
                 return asked
             }
+            // Claude Code's own lines between the messages (12.12).
+            if !contains(line.prefix(120), codexEvent), !contains(line.prefix(120), codexItem) {
+                if let events = ClaudeEvents.messages(line) { return events }
+            }
             return one(line).map { [$0] } ?? []
         }
     }
 
+    /// `memmem`: a line with a screenshot in it is a megabyte, and each is searched several times.
     private static func contains(_ hay: ArraySlice<UInt8>, _ needle: [UInt8]) -> Bool {
-        guard hay.count >= needle.count, let first = needle.first else { return false }
-        var i = hay.startIndex
-        let last = hay.endIndex - needle.count
-        while i <= last {
-            if hay[i] == first, hay[i..<(i + needle.count)].elementsEqual(needle) { return true }
-            i += 1
+        guard !needle.isEmpty, hay.count >= needle.count else { return false }
+        return hay.withUnsafeBytes { h in
+            needle.withUnsafeBytes { n in memmem(h.baseAddress!, h.count, n.baseAddress!, n.count) != nil }
         }
-        return false
     }
 }
 
@@ -1020,6 +1296,36 @@ enum ClaudeToolLabel {
             if let value = string(after: Array("\"\(key)\":\"".utf8), in: line[start...]) { input[key] = value }
         }
         return label(name: name, input: input)
+    }
+
+    /// The call starts one of Claude's agents (Agent, or Task in older
+    /// Claude Code): the last call in the line is one of them.
+    static func startsAgent(line: ArraySlice<UInt8>) -> Bool {
+        if line.count <= 64_000,
+           let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+           let parts = (obj["message"] as? [String: Any])?["content"] as? [[String: Any]] {
+            let call = parts.last { $0["type"] as? String == "tool_use" }
+            let name = call?["name"] as? String
+            return (name == "Agent" || name == "Task") && !SubagentLog.fetches(call?["input"] as? [String: Any])
+        }
+        var start = line.startIndex
+        var last: Int?
+        let key = Array("\"type\":\"tool_use\"".utf8)
+        while let at = find(line[start...], key) { last = at; start = at + key.count }
+        guard let from = last, let name = string(after: Array("\"name\":\"".utf8), in: line[from...]) else { return false }
+        return name == "Agent" || name == "Task"
+    }
+
+    /// The call runs a workflow (the Workflow tool, Claude's orchestration):
+    /// its words, as Claude Code names it, or nil.
+    static func startsWorkflow(line: ArraySlice<UInt8>) -> String? {
+        guard find(line, Array("\"name\":\"Workflow\"".utf8)) != nil else { return nil }
+        guard line.count <= 256_000,
+              let obj = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+              let parts = (obj["message"] as? [String: Any])?["content"] as? [[String: Any]],
+              let call = parts.last(where: { $0["type"] as? String == "tool_use" }),
+              call["name"] as? String == "Workflow" else { return line.count > 256_000 ? "workflow" : nil }
+        return SubagentLog.workflowWords(call["input"] as? [String: Any] ?? [:])
     }
 
     static func label(name: String, input: [String: Any]) -> String? {
@@ -1057,15 +1363,7 @@ enum ClaudeToolLabel {
         }
     }
 
-    private static func find(_ hay: ArraySlice<UInt8>, _ needle: [UInt8]) -> Int? {
-        guard let first = needle.first, hay.count >= needle.count else { return nil }
-        var i = hay.startIndex
-        while i <= hay.endIndex - needle.count {
-            if hay[i] == first, hay[i..<(i + needle.count)].elementsEqual(needle) { return i }
-            i += 1
-        }
-        return nil
-    }
+    private static func find(_ hay: ArraySlice<UInt8>, _ needle: [UInt8]) -> Int? { Bytes.find(hay, needle) }
 
     /// The JSON string right after `key`, up to 400 bytes, escapes read.
     private static func string(after key: [UInt8], in hay: ArraySlice<UInt8>) -> String? {
@@ -1158,6 +1456,9 @@ extension NSAttributedString.Key {
     static let simpleSteps = NSAttributedString.Key("qeepl.simpleSteps")
     /// The opened steps of a turn (its key): they grow in and fold away.
     static let simpleFold = NSAttributedString.Key("qeepl.simpleFold")
+    /// The words a sent prompt replied to, at its top (the words): a click
+    /// goes to them and lights them a moment, as in Telegram (21.12).
+    static let simpleReplyTo = NSAttributedString.Key("qeepl.simpleReplyTo")
     /// Their own paragraph style and ink, kept while they are scaled.
     static let simpleFoldStyle = NSAttributedString.Key("qeepl.simpleFoldStyle")
     static let simpleFoldInk = NSAttributedString.Key("qeepl.simpleFoldInk")
@@ -1199,17 +1500,20 @@ struct SimpleDocument {
         doc.width = width
         for (i, turn) in turns.enumerated() {
             doc.stepsInTurn = 0
-            if !turn.prompt.isEmpty { doc.addPrompt(turn.prompt, at: turn.at, first: i == 0, queued: turn.queued, images: turn.images, quote: turn.quote) }
+            if let glyph = turn.event {
+                if i > 0 { doc.addTurnRule() }
+                doc.addEvent(glyph, turn.prompt)
+            } else if !turn.prompt.isEmpty { doc.addPrompt(turn.prompt, at: turn.at, first: i == 0, queued: turn.queued, afterCompact: turn.afterCompact, images: turn.images, quote: turn.quote) }
             else if i > 0 { doc.addTurnRule() }
             doc.addImages(turn.images, tags: Self.pictureTags(in: turn.prompt))
             // The first words under a prompt stand as far from its band as the band from what was above.
             var gap = turn.prompt.isEmpty ? round(look.size * 0.25) : round(look.size * 0.5)
-            // Claude's words between its steps fold into one line (29.11):
-            // the answer stands out. While it works its latest words stay.
-            // A report among them (a table, a heading, a long text) is what the
-            // person came for and stays open where it was said, the steps
-            // around it fold on each side (30.11: a whole comparison table went
-            // into the steps because a short line came after it).
+            // Only what Claude did folds into "N steps", never a word it said
+            // (0.4.450). Which of its words were meant for the person was
+            // guessed here (a report, a question in the prompt, the words it
+            // stopped on), and each wrong guess hid an answer. The guesses
+            // are left to the ink and the dot: an answer stands out, a line
+            // on the way is quieter, all of them are in sight.
             let foldable = turn.answer != nil ? turn.notes.count : max(0, turn.notes.count - 1)
             // A tool call is a quieter step than words: what Claude did, in a
             // few words, as its terminal prints "⏺ Bash(…)" the moment it
@@ -1221,12 +1525,12 @@ struct SimpleDocument {
                 doc.addMessage(turn.notes[i], color: turn.tools.contains(i) ? look.dim : look.note, spacing: gap, dot: look.done)
                 gap = round(look.size * 0.25)
             }
-            // While Claude works its latest words stay in sight too (29.11).
-            let latestWords = turn.answer == nil ? turn.notes.indices.last { !turn.tools.contains($0) } : nil
             var run: [Int] = []
             var runs = 0
             var seconds: TimeInterval?
-            if turn.answer != nil, let start = turn.at, let end = turn.doneAt { seconds = end.timeIntervalSince(start) }
+            // With words between them there are several runs, and the turn's
+            // whole time belongs to none of them: "Done in" has it.
+            if turn.answer != nil, Self.stepRunCount(turn) == 1, let start = turn.at, let end = turn.doneAt { seconds = end.timeIntervalSince(start) }
             func flush() {
                 defer { run = [] }
                 guard run.count >= 2 else {
@@ -1244,34 +1548,45 @@ struct SimpleDocument {
                     doc.markFold(key, from: from)
                 }
             }
-            // Words Claude stopped on are said to the person (01.12): open, as
-            // the answer, wherever they stand in the turn; only the words it
-            // went on from with a tool fold.
-            // Asked a question, Claude's first words before any tool are its
-            // answer more often than not ("Хватит: …", then it goes to work):
-            // folded into the steps, the answer to the person's question was
-            // three clicks away (08.12).
+            // Drawn as an answer: words Claude stopped on (01.12), a report,
+            // and, asked a question, its first words before any tool (08.12).
             let opening = turn.prompt.contains("?")
-                ? turn.notes.indices.first { !turn.tools.contains($0) }.flatMap { i in turn.tools.contains { $0 < i } ? nil : i }
+                ? turn.notes.indices.first { turn.isWords($0) }.flatMap { i in turn.tools.contains { $0 < i } ? nil : i }
                 : nil
             for (i, note) in turn.notes[..<foldable].enumerated() {
-                let said = !turn.tools.contains(i) && (Self.isReport(note) || turn.said.contains(i) || i == opening)
-                guard said || i == latestWords else { run.append(i); continue }
+                // Claude Code's own line stays in sight, as on its screen (12.12).
+                if let glyph = turn.events[i] {
+                    flush()
+                    doc.addEvent(glyph, note)
+                    gap = round(look.size * 0.25)
+                    continue
+                }
+                guard turn.isWords(i) else { run.append(i); continue }
                 flush()
-                if said { doc.addMessage(note, color: look.body, spacing: gap) } else { step(i) }
+                if Self.isReport(note) || turn.said.contains(i) || i == opening {
+                    doc.addMessage(note, color: look.body, spacing: gap)
+                } else { step(i) }
                 gap = round(look.size * 0.25)
             }
             flush()
             for (i, note) in turn.notes.enumerated() where i >= foldable {
-                if turn.said.contains(i) { doc.addMessage(note, color: look.body, spacing: gap) } else { step(i) }
+                if let glyph = turn.events[i] { doc.addEvent(glyph, note) }
+                else if turn.said.contains(i) { doc.addMessage(note, color: look.body, spacing: gap) } else { step(i) }
                 gap = round(look.size * 0.25)
             }
             if let answer = turn.answer, !answer.isEmpty { doc.addMessage(answer, color: look.body, spacing: gap) }
             if turn.interrupted, let end = turn.doneAt { doc.addInterrupted(at: end) }
             else if turn.asked, let end = turn.doneAt { doc.addInterrupted(at: end, word: L("Asked you"), color: look.dim, star: SimpleLook.claude) }
-            else if turn.answer != nil, !turn.local, let start = turn.at, let end = turn.doneAt { doc.addDone(from: start, to: end) }
-            if let program = turn.starting { doc.addWorking(since: nil, word: L("Starting %@…", program)) }
+            else if turn.answer != nil, !turn.local, !(turn.event != nil && turn.notes.isEmpty && (turn.answer ?? "").isEmpty),
+                    let start = turn.at, let end = turn.doneAt { doc.addDone(from: start, to: end) }
+            if turn.transcript { doc.addNotice(L("Claude shows its detailed transcript · Esc to go back")) }
+            else if let program = turn.starting { doc.addWorking(since: nil, word: L("Starting %@…", program)) }
+            else if turn.reading { doc.addWorking(since: nil, word: L("Reading the conversation…")) }
+            else if turn.sending { doc.addWorking(since: nil, word: L("Sending…")) }
             else if turn.working { doc.addWorking(since: turn.at) }
+            // "Waiting for …" only once Claude's turn is over: while it works,
+            // its own line says so (12.12: both stood at once).
+            if !turn.agents.isEmpty { doc.addAgents(turn.agents, waiting: turn.answer != nil && !turn.working && turn.starting == nil) }
         }
         if doc.text.string.hasSuffix("\n") { doc.text.deleteCharacters(in: NSRange(location: doc.text.length - 1, length: 1)) }
         return doc.text
@@ -1280,17 +1595,6 @@ struct SimpleDocument {
     // MARK: Pieces
 
     private var lineHeight: CGFloat { 1.22 }
-
-    private func paragraph(left: CGFloat, before: CGFloat = 0, after: CGFloat? = nil) -> NSMutableParagraphStyle {
-        let p = NSMutableParagraphStyle()
-        p.firstLineHeadIndent = left
-        p.headIndent = left
-        p.tailIndent = -look.side
-        p.lineHeightMultiple = lineHeight
-        p.paragraphSpacingBefore = before
-        p.paragraphSpacing = after ?? round(look.size * 0.7)
-        return p
-    }
 
     private static let imageTag = try! NSRegularExpression(pattern: #"\[Image #\d+\]"#)
 
@@ -1305,7 +1609,7 @@ struct SimpleDocument {
     static let sendQueuedKey = "\u{1}queue-send"
     static let editQueuedKey = "\u{1}queue-edit"
 
-    mutating func addPrompt(_ prompt: String, at: Date?, first: Bool, queued: Bool = false, images: [String] = [], quote: String? = nil) {
+    mutating func addPrompt(_ prompt: String, at: Date?, first: Bool, queued: Bool = false, afterCompact: Bool = false, images: [String] = [], quote: String? = nil) {
         let band = NSTextBlock()
         band.backgroundColor = look.promptFill
         band.setContentWidth(100, type: .percentageValueType)
@@ -1355,8 +1659,13 @@ struct SimpleDocument {
                 hint.textBlocks = [band]
                 hint.paragraphSpacingBefore = 4
                 let quiet: [NSAttributedString.Key: Any] = [.font: look.promptFont, .foregroundColor: look.dim, .paragraphStyle: hint]
-                let line = NSMutableAttributedString(string: "⎿ " + L("Queued") + " · ", attributes: quiet)
-                for (i, (words, key)) in [(L("ctrl+enter to send now"), Self.sendQueuedKey), (L("↑ to edit"), Self.editQueuedKey)].enumerated() {
+                // While Claude compacts it takes no "send now" at all (13.12,
+                // Claude Code 2.1.346): the line says when the prompt goes
+                // in place of a button that does nothing.
+                let line = NSMutableAttributedString(string: "⎿ " + L("Queued") + " · " + (afterCompact ? L("goes right after compacting") + " · " : ""),
+                                                     attributes: quiet)
+                let send = afterCompact ? [] : [(L("ctrl+enter to send now"), Self.sendQueuedKey)]
+                for (i, (words, key)) in (send + [(L("↑ to edit"), Self.editQueuedKey)]).enumerated() {
                     if i > 0 { line.append(NSAttributedString(string: " · ", attributes: quiet)) }
                     var button = quiet
                     button[.foregroundColor] = look.ink
@@ -1385,8 +1694,9 @@ struct SimpleDocument {
         let p = NSMutableParagraphStyle()
         p.textBlocks = [band, bar]
         p.lineHeightMultiple = 1.08
-        let attrs: [NSAttributedString.Key: Any] = [.font: look.bodyFont, .foregroundColor: look.note, .paragraphStyle: p]
-        text.append(NSAttributedString(string: quote.trimmingCharacters(in: .whitespacesAndNewlines) + "\n", attributes: attrs))
+        let words = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+        let attrs: [NSAttributedString.Key: Any] = [.font: look.bodyFont, .foregroundColor: look.note, .paragraphStyle: p, .simpleReplyTo: words]
+        text.append(NSAttributedString(string: words + "\n", attributes: attrs))
         // The room under it is a paragraph of the band only: inside the bar
         // it would lengthen the line.
         let gap = NSMutableParagraphStyle()
@@ -1537,8 +1847,64 @@ struct SimpleDocument {
         text.append(line)
     }
 
+    /// Claude Code's own line (12.12), as its terminal prints it: its mark in
+    /// Claude's colour, the words quiet; more lines of it (a Stop hook's
+    /// words) under the first.
+    mutating func addEvent(_ glyph: String, _ words: String) {
+        leaveBlock()
+        // "⏺" is drawn as an emoji button without the text-style selector.
+        let mark = glyph == ClaudeEvents.task ? glyph + "\u{FE0E}" : glyph
+        // The mark stands centred on the column of the messages' ● and the
+        // steps' dotted line (17.12: "∷" stood left of it, drawn from the
+        // line's edge); its words still start where every line's words do.
+        let markInk = SimpleTextView.ink(of: NSAttributedString(string: mark, attributes: [.font: look.monoFont]))
+        let messageDot = SimpleTextView.dotInk(SimpleTextView.dotGlyphFont(size: look.size))
+        let indent = max(0, SimpleTextView.dotLeft(look) + messageDot.midX - markInk.midX)
+        let advance = NSAttributedString(string: mark + " ", attributes: [.font: look.monoFont]).size().width
+        let p = NSMutableParagraphStyle()
+        p.firstLineHeadIndent = indent
+        p.headIndent = look.textLeft
+        p.tailIndent = -look.side
+        p.lineHeightMultiple = lineHeight
+        p.paragraphSpacingBefore = round(look.size * 0.3)
+        p.paragraphSpacing = round(look.size * 0.3)
+        var rows = words.components(separatedBy: "\n")
+        let first = rows.removeFirst()
+        let line = NSMutableAttributedString(string: mark + " " + first + "\n", attributes: [
+            .font: look.monoFont, .foregroundColor: look.dim, .paragraphStyle: p])
+        let markLength = (mark as NSString).length
+        line.addAttribute(.foregroundColor, value: SimpleLook.claude, range: NSRange(location: 0, length: markLength))
+        line.addAttribute(.kern, value: look.textLeft - indent - advance, range: NSRange(location: markLength, length: 1))
+        text.append(line)
+        while rows.last?.trimmingCharacters(in: .whitespaces).isEmpty == true { rows.removeLast() }
+        guard !rows.isEmpty else { return }
+        let under = NSMutableParagraphStyle()
+        under.firstLineHeadIndent = look.textLeft
+        under.headIndent = look.textLeft
+        under.tailIndent = -look.side
+        under.lineHeightMultiple = lineHeight
+        under.paragraphSpacing = round(look.size * 0.3)
+        text.append(NSAttributedString(string: rows.joined(separator: "\n") + "\n", attributes: [
+            .font: look.monoFont, .foregroundColor: look.dim, .paragraphStyle: under]))
+    }
+
     /// "✻ Working… · since 11:14 AM": Claude at work, said by the view when no
     /// line of Claude's own shows it.
+    /// A line of Qeepl's about Claude's screen, Claude's star still.
+    mutating func addNotice(_ word: String) {
+        leaveBlock()
+        addSpace(round(look.size * 0.45))
+        let p = NSMutableParagraphStyle()
+        p.firstLineHeadIndent = look.side
+        p.headIndent = look.textLeft
+        p.tailIndent = -look.side
+        p.paragraphSpacing = round(look.size * 0.35)
+        let line = NSMutableAttributedString(string: "✻ " + word + "\n", attributes: [
+            .font: look.monoFont, .foregroundColor: look.dim, .paragraphStyle: p])
+        line.addAttribute(.foregroundColor, value: SimpleLook.claude, range: NSRange(location: 0, length: 1))
+        text.append(line)
+    }
+
     mutating func addWorking(since start: Date?, word: String = L("Working…")) {
         leaveBlock()
         addSpace(round(look.size * 0.45))
@@ -1563,6 +1929,41 @@ struct SimpleDocument {
         text.append(line)
     }
 
+    /// Claude's agents at work (12.12), as Claude Code lists them under its
+    /// box: "✻ Waiting for 2 agents to finish" while Claude itself is idle,
+    /// then a line for each agent with when it started.
+    mutating func addAgents(_ agents: [SubagentLog.Agent], waiting: Bool) {
+        if waiting {
+            let flows = agents.filter(\.workflow).count
+            let others = agents.count - flows
+            let word: String
+            if flows == 0 { word = others == 1 ? L("Waiting for 1 agent to finish") : L("Waiting for %d agents to finish", others) }
+            else if others == 0 { word = flows == 1 ? L("Waiting for 1 workflow to finish") : L("Waiting for %d workflows to finish", flows) }
+            else { word = L("Waiting for %d agents and workflows to finish", agents.count) }
+            addWorking(since: nil, word: word)
+        }
+        let p = NSMutableParagraphStyle()
+        p.firstLineHeadIndent = look.textLeft
+        p.headIndent = look.textLeft + ("◯ " as NSString).size(withAttributes: [.font: look.monoFont]).width
+        p.tailIndent = -look.side
+        p.lineHeightMultiple = 1.1
+        p.paragraphSpacing = round(look.size * 0.2)
+        for agent in agents {
+            var words = "◯ " + agent.description
+            if agent.workflow, agent.total > 0 { words += " · " + L("%d of %d agents done", agent.done, agent.total) }
+            let time = agent.since.map { DateFormatter.localizedString(from: $0, dateStyle: .none, timeStyle: .short) }
+            if let time { words += " · " + L("since %@", time) }
+            let line = NSMutableAttributedString(string: words + "\n", attributes: [
+                .font: look.monoFont, .foregroundColor: look.dim, .paragraphStyle: p])
+            line.addAttribute(.foregroundColor, value: SimpleLook.claude, range: NSRange(location: 0, length: 1))
+            if let time {
+                let r = (line.string as NSString).range(of: time, options: .backwards)
+                if r.location != NSNotFound { line.addAttribute(.foregroundColor, value: look.done, range: r) }
+            }
+            text.append(line)
+        }
+    }
+
     /// "41s", "3m 5s", "1h 2m", as Claude counts its work.
     static func duration(_ seconds: TimeInterval) -> String {
         let s = max(0, Int(seconds.rounded()))
@@ -1571,6 +1972,18 @@ struct SimpleDocument {
         if s < 60 { return part(s, sec) }
         if s < 3600 { return s % 60 == 0 ? part(s / 60, min) : part(s / 60, min) + " " + part(s % 60, sec) }
         return (s % 3600) / 60 == 0 ? part(s / 3600, hour) : part(s / 3600, hour) + " " + part((s % 3600) / 60, min)
+    }
+
+    /// How many "N steps" lines a finished turn folds into.
+    static func stepRunCount(_ turn: SimpleTurn) -> Int {
+        var runs = 0
+        var length = 0
+        for i in turn.notes.indices {
+            if turn.isWords(i) || turn.events[i] != nil { length = 0; continue }
+            length += 1
+            if length == 2 { runs += 1 }
+        }
+        return runs
     }
 
     /// Words written to be read, not a step: a Markdown table, a heading, a
@@ -1620,13 +2033,17 @@ struct SimpleDocument {
         // Opened, its steps are added one by one and count themselves.
         if !open { stepsInTurn += count }
         leaveBlock()
+        let small = NSFont.systemFont(ofSize: round(look.size * 0.5))
         let p = NSMutableParagraphStyle()
-        p.firstLineHeadIndent = look.side
+        // The first dot stands right over the ● of the messages, where the
+        // dotted line comes up from (15.12: it stood off to the left; its
+        // glyph is smaller and was drawn from the line's edge).
+        let messageDot = SimpleTextView.dotInk(SimpleTextView.dotGlyphFont(size: look.size))
+        p.firstLineHeadIndent = max(0, SimpleTextView.dotLeft(look) + messageDot.midX - SimpleTextView.dotInk(small).midX)
         p.headIndent = look.textLeft
         p.tailIndent = -look.side
         p.paragraphSpacingBefore = spacing
         p.paragraphSpacing = round(look.size * 0.15)
-        let small = NSFont.systemFont(ofSize: round(look.size * 0.5))
         let words = NSFont.systemFont(ofSize: max(10, look.size - 2))
         let line = NSMutableAttributedString()
         for i in 0..<min(count, 14) {
@@ -1697,6 +2114,7 @@ final class PromptMeta: NSObject {
 enum SimpleMarkdown {
     private static let paths = try! NSRegularExpression(
         pattern: #"(?<![\w/:.@])(~?/[\w.\-]+(?:/[\w.\-]+)+/?|[\w.\-]+(?:/[\w.\-]+)+\.[A-Za-z0-9]{1,8})(?![\w/])"#)
+    private static let fileAddresses = try! NSRegularExpression(pattern: #"(?<!\w)file://[^\s<>"'`]+"#)
     /// A bare file name ("demo-reel-final.mp4"): a link only when the file
     /// is found (`SimpleFiles`), so "Node.js" or "e.g." stay words.
     static let names = try! NSRegularExpression(
@@ -1783,7 +2201,6 @@ enum SimpleMarkdown {
         private var rows: [Int: (row: Int, lastRowID: Int?)] = [:]
         private var quotes: [Int: NSTextBlock] = [:]
         private var isFirst = true
-        private var previousKind: PresentationIntent.Kind?
         /// The last paragraph was a code block, a table or a quote: the next
         /// one keeps its distance itself.
         private var lastWasBlock = false
@@ -1893,7 +2310,6 @@ enum SimpleMarkdown {
                 let trimmed = body.string.hasSuffix("\n") ? body.attributedSubstring(from: NSRange(location: 0, length: body.length - 1)) : body
                 body = NSMutableAttributedString(attributedString: trimmed)
             }
-            let kind = currentKinds.first
             let p = paragraphStyle()
             let block = !p.textBlocks.isEmpty
             let group: AnyObject? = (p.textBlocks.first as? NSTextTableBlock)?.table ?? p.textBlocks.first
@@ -1931,7 +2347,6 @@ enum SimpleMarkdown {
                 out.append(m)
             }
             isFirst = false
-            previousKind = kind
             lastWasBlock = block
             lastGroup = group
         }
@@ -2100,7 +2515,24 @@ enum SimpleMarkdown {
                 m.addAttributes([.link: file, .underlineStyle: NSUnderlineStyle.single.rawValue], range: range)
                 if colour { m.addAttribute(.foregroundColor, value: look.code, range: range) }
             }
+            // An address of a file ("file:///…/index.html", 20.12: only coloured,
+            // a click did nothing): the same link as its path.
+            for match in SimpleMarkdown.fileAddresses.matches(in: m.string, range: all) {
+                var range = match.range
+                while range.length > 1, ".,;:!?)]»".contains(ns.substring(with: NSRange(location: NSMaxRange(range) - 1, length: 1))) {
+                    range.length -= 1
+                }
+                taken.append(match.range)
+                if m.attribute(.link, at: range.location, effectiveRange: nil) != nil { continue }
+                guard let url = URL(string: ns.substring(with: range)), url.isFileURL, url.path.count > 1 else { continue }
+                if let window = SimpleFiles.remoteWindow {
+                    if let there = RemoteFiles.link(window: window, path: url.path) { link(there, range) }
+                } else if FileManager.default.fileExists(atPath: url.path) {
+                    link(url, range)
+                }
+            }
             for match in SimpleMarkdown.paths.matches(in: m.string, range: all) {
+                if taken.contains(where: { NSIntersectionRange($0, match.range).length > 0 }) { continue }
                 if m.attribute(.link, at: match.range.location, effectiveRange: nil) != nil { continue }
                 if colour { m.addAttribute(.foregroundColor, value: look.code, range: match.range) }
                 // A sentence's full stop is not part of the name.
@@ -2109,6 +2541,14 @@ enum SimpleMarkdown {
                     range.length -= 1
                 }
                 taken.append(match.range)
+                // A full path of another machine: a click copies it here.
+                if let window = SimpleFiles.remoteWindow {
+                    let written = ns.substring(with: range)
+                    if RemoteFiles.isFullPath(written), let url = RemoteFiles.link(window: window, path: written) {
+                        link(url, range)
+                        continue
+                    }
+                }
                 var file = SimpleFiles.shared.file(ns.substring(with: range))
                 if let spaced = SimpleMarkdown.spacedFile(in: ns, from: range) {
                     range = spaced.range
@@ -2238,13 +2678,15 @@ final class SimpleLayoutManager: NSLayoutManager {
 /// The conversation's text: selectable and copyable; a plain click, typing
 /// and a right click go to the terminal under it, so Claude's box keeps the
 /// keyboard and its card opens as on the terminal.
-final class SimpleTextView: NSTextView, CursorProviding {
+final class SimpleTextView: PickableTextView, CursorProviding {
     var onPlainClick: (() -> Void)?
     /// "[Image #N]" was clicked: its picture among the prompt's, and the
     /// window rect of the tag it grows out of.
     var onImageClick: ((PictureRef, NSRect) -> Void)?
     /// The folded steps' line was clicked: its turn's key.
     var onStepsClick: ((String) -> Void)?
+    /// A click on the quote of a sent prompt: its words and where it stands.
+    var onReplyClick: ((String, Int) -> Void)?
     /// How open a turn's steps are (0 folded, 1 open): the chevron turns
     /// with it, the steps' dots fade with it.
     var foldShown: (String) -> CGFloat = { _ in 0 }
@@ -2267,6 +2709,7 @@ final class SimpleTextView: NSTextView, CursorProviding {
         enclosingCanvasWindow?.pressedInside()
         let p = convert(event.locationInWindow, from: nil)
         if let steps = stepsLine(at: p) { return onStepsClick?(steps.key) ?? () }
+        if let reply = replyQuote(at: p) { return onReplyClick?(reply.words, reply.at) ?? () }
         if let tag = imageTag(at: p) {
             if ImageLightbox.mayOpen { onImageClick?(tag.ref, convert(tag.rect, to: nil)) }
             return
@@ -2275,6 +2718,9 @@ final class SimpleTextView: NSTextView, CursorProviding {
         // words were grey while they were being picked and turned blue only on
         // the release (03.12). Typing still goes to the terminal (`onKey`).
         window?.makeFirstResponder(self)
+        // What Claude writes meanwhile waits for the release.
+        hold()
+        defer { letGo() }
         super.mouseDown(with: event)
         if selectedRange().length == 0 { return onPlainClick?() ?? () }
         // Words picked: the keyboard stays here, so ⌘C copies just them (29.11),
@@ -2284,13 +2730,18 @@ final class SimpleTextView: NSTextView, CursorProviding {
         onSelected?()
     }
 
-    /// Exactly the words selected, as plain text: the terminal's colours in
-    /// a rich copy pasted white on white into Notes and mail.
     override func copy(_ sender: Any?) {
         guard let words = Self.copiedWords(of: self) else { return }
-        let pb = CopyTarget.pasteboard
-        pb.clearContents()
-        pb.setString(cleanWords?(words) ?? words, forType: .string)
+        CopyTarget.put(cleanWords?(words) ?? words)
+    }
+
+    /// Words that were selected when Claude folded them away: ⌘C still
+    /// copies them, until the next press or key.
+    var foldedWords: String?
+
+    override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
+        foldedWords = nil
+        super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
     }
 
     /// The passage as Claude wrote it in its file, paragraphs and lists as
@@ -2300,14 +2751,40 @@ final class SimpleTextView: NSTextView, CursorProviding {
 
     /// The selected words, a picture's place left out; nil without a selection.
     static func copiedWords(of text: NSTextView) -> String? {
-        let words = text.string as NSString
-        let picked = text.selectedRanges.map(\.rangeValue).filter { $0.length > 0 && NSMaxRange($0) <= words.length }
-        guard !picked.isEmpty else { return nil }
-        let out = picked.map { words.substring(with: $0) }.joined(separator: "\n")
-            .replacingOccurrences(of: "\u{FFFC}", with: "")
+        (paragraphed(text) ?? CopyTarget.selected(in: text) ?? (text as? SimpleTextView)?.foldedWords)?
             // A list item's mark is "1.\t" here, for its column: one space
             // after it, as it is typed.
             .replacingOccurrences(of: #"(?m)^(\d+\.|•|◦)\t"#, with: "$1 ", options: .regularExpression)
+    }
+
+    /// The selection with an empty line between paragraphs, as they were
+    /// written: here paragraphs part by spacing, not by an empty line, and a
+    /// quote of two paragraphs pasted into Telegram as one block (21.12).
+    /// Lines of a list or a code block keep one line break.
+    static func paragraphed(_ text: NSTextView) -> String? {
+        guard let storage = text.textStorage else { return nil }
+        let ns = storage.string as NSString
+        let picked = text.selectedRanges.map(\.rangeValue).filter { $0.length > 0 && NSMaxRange($0) <= ns.length }
+        guard !picked.isEmpty else { return nil }
+        func gap(after i: Int) -> Bool {
+            let size = (storage.attribute(.font, at: i, effectiveRange: nil) as? NSFont)?.pointSize ?? 13
+            let ends = (storage.attribute(.paragraphStyle, at: i, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacing ?? 0
+            let next = i + 1 < ns.length ? (storage.attribute(.paragraphStyle, at: i + 1, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacingBefore ?? 0 : 0
+            return max(ends, next) >= size * 0.6
+        }
+        let parts = picked.map { r -> String in
+            var out = ""
+            for i in r.location..<NSMaxRange(r) {
+                let c = ns.character(at: i)
+                if c == 0x0A, gap(after: i), !out.hasSuffix("\n"), i + 1 < NSMaxRange(r), ns.character(at: i + 1) != 0x0A {
+                    out += "\n\n"
+                } else if c != 0xFFFC {
+                    out += String(utf16CodeUnits: [c], count: 1)
+                }
+            }
+            return out
+        }
+        let out = parts.joined(separator: "\n")
         return out.isEmpty ? nil : out
     }
 
@@ -2346,10 +2823,49 @@ final class SimpleTextView: NSTextView, CursorProviding {
 
     func cursor(atWindowPoint point: NSPoint) -> NSCursor? {
         let p = convert(point, from: nil)
-        return overTile(p) || imageTag(at: p) != nil || stepsLine(at: p) != nil || link(atPoint: p) != nil ? .pointingHand : nil
+        return overTile(p) || imageTag(at: p) != nil || stepsLine(at: p) != nil || replyQuote(at: p) != nil || link(atPoint: p) != nil ? .pointingHand : nil
     }
 
     /// The folded steps' line under a point: its turn's key and its letters.
+    /// The quote at the top of a sent prompt under `p`, if any.
+    func replyQuote(at p: NSPoint) -> (words: String, at: Int)? {
+        guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
+        let origin = textContainerOrigin
+        let g = lm.glyphIndex(for: NSPoint(x: p.x - origin.x, y: p.y - origin.y), in: tc, fractionOfDistanceThroughGlyph: nil)
+        let c = lm.characterIndexForGlyph(at: g)
+        guard c < storage.length else { return nil }
+        var range = NSRange()
+        guard let words = storage.attribute(.simpleReplyTo, at: c, longestEffectiveRange: &range,
+                                            in: NSRange(location: 0, length: storage.length)) as? String else { return nil }
+        let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        let r = lm.boundingRect(forGlyphRange: glyphs, in: tc).offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -4, dy: -3)
+        return r.contains(p) ? (words, range.location) : nil
+    }
+
+    /// Where `words` last stand before `limit`, spaces and line breaks
+    /// aside (the view folds lines its own way).
+    nonisolated static func find(_ words: String, in string: NSString, before limit: Int) -> NSRange? {
+        func skip(_ c: unichar) -> Bool { c == 0xFFFC || c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xA0 || c == 0x2028 }
+        let want = words.utf16.filter { !skip($0) }
+        guard !want.isEmpty else { return nil }
+        var flat: [unichar] = [], at: [Int] = []
+        flat.reserveCapacity(min(limit, string.length))
+        for i in 0..<min(limit, string.length) {
+            let c = string.character(at: i)
+            if !skip(c) { flat.append(c); at.append(i) }
+        }
+        guard flat.count >= want.count else { return nil }
+        var start = flat.count - want.count
+        while start >= 0 {
+            if flat[start] == want[0], Array(flat[start..<start + want.count]) == want {
+                let a = at[start], b = at[start + want.count - 1]
+                return NSRange(location: a, length: b - a + 1)
+            }
+            start -= 1
+        }
+        return nil
+    }
+
     func stepsLine(at p: NSPoint) -> (key: String, range: NSRange)? {
         guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
         let origin = textContainerOrigin
@@ -2458,7 +2974,7 @@ final class SimpleTextView: NSTextView, CursorProviding {
     override func cursorUpdate(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         if p.x > visibleRect.maxX - Self.tickStrip || isCovered(at: event.locationInWindow) { return }
-        if overTile(p) || imageTag(at: p) != nil || stepsLine(at: p) != nil || link(atPoint: p) != nil { return NSCursor.pointingHand.set() }
+        if overTile(p) || imageTag(at: p) != nil || stepsLine(at: p) != nil || replyQuote(at: p) != nil || link(atPoint: p) != nil { return NSCursor.pointingHand.set() }
         super.cursorUpdate(with: event)
     }
 
@@ -2483,32 +2999,16 @@ final class SimpleTextView: NSTextView, CursorProviding {
 
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
 
-    /// The link under a click: the right-click card offers Copy Link for it.
-    func link(at event: NSEvent) -> URL? { link(atPoint: convert(event.locationInWindow, from: nil)) }
-
     /// Opens a file a link points at; tests put their own here.
     static var openFile: (URL) -> Void = { NSWorkspace.shared.open($0) }
 
     override func clicked(onLink link: Any, at charIndex: Int) {
         if let url = link as? URL, url.isFileURL { return Self.openFile(url) }
+        if let url = link as? URL, url.scheme == RemoteFiles.scheme { return RemoteFiles.shared.open(url) }
         super.clicked(onLink: link, at: charIndex)
     }
 
-    func link(atPoint point: NSPoint) -> URL? {
-        guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
-        var p = point
-        p.x -= textContainerOrigin.x
-        p.y -= textContainerOrigin.y
-        let glyph = lm.glyphIndex(for: p, in: tc)
-        guard lm.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: tc).insetBy(dx: -2, dy: -2).contains(p) else { return nil }
-        let at = lm.characterIndexForGlyph(at: glyph)
-        guard at < storage.length else { return nil }
-        switch storage.attribute(.link, at: at, effectiveRange: nil) {
-        case let url as URL: return url
-        case let text as String: return URL(string: text)
-        default: return nil
-        }
-    }
+    func link(atPoint point: NSPoint) -> URL? { linkUnder(convert(point, to: nil))?.url }
     override func rightMouseUp(with event: NSEvent) { onRightRelease?(event) }
     override func menu(for event: NSEvent) -> NSMenu? { nil }
 
@@ -2569,18 +3069,30 @@ final class SimpleTextView: NSTextView, CursorProviding {
         }
     }
 
-    private var dotGlyphFont: NSFont { NSFont.systemFont(ofSize: round(dotFont.pointSize * 0.62)) }
+    private var dotGlyphFont: NSFont { Self.dotGlyphFont(size: dotFont.pointSize) }
+    /// The ● before a message, for text of `size`.
+    static func dotGlyphFont(size: CGFloat) -> NSFont { NSFont.systemFont(ofSize: round(size * 0.62)) }
 
     /// The ink of the ● from where it is drawn: x from its origin.
-    private var dotInk: NSRect {
-        let font = dotGlyphFont as CTFont
+    private var dotInk: NSRect { Self.dotInk(dotGlyphFont) }
+    static func dotInk(_ glyphFont: NSFont) -> NSRect {
+        let font = glyphFont as CTFont
         var chars: [UniChar] = Array("●".utf16)
         var glyphs = [CGGlyph](repeating: 0, count: chars.count)
         guard CTFontGetGlyphsForCharacters(font, &chars, &glyphs, chars.count) else {
-            let size = NSAttributedString(string: "●", attributes: [.font: dotGlyphFont]).size()
+            let size = NSAttributedString(string: "●", attributes: [.font: glyphFont]).size()
             return NSRect(x: 0, y: 0, width: size.width, height: size.height * 0.72)
         }
         return CTFontGetBoundingRectsForGlyphs(font, .horizontal, &glyphs, nil, 1)
+    }
+
+    /// Where the ● of messages is drawn from, for a look.
+    static func dotLeft(_ look: SimpleLook) -> CGFloat { look.side + 1 }
+
+    /// The ink of a short run of text from its origin, a fallback font's
+    /// glyph included ("⏺" is not in the mono font).
+    static func ink(of string: NSAttributedString) -> NSRect {
+        CTLineGetBoundsWithOptions(CTLineCreateWithAttributedString(string), .useGlyphPathBounds)
     }
 
     /// The middle of the ● of the message starting at `location`, in the view.
@@ -2693,7 +3205,7 @@ final class SimpleConversationView: NSView {
     func build(turns: [SimpleTurn], width: CGFloat, look: SimpleLook) -> CGFloat {
         self.look = look
         text.dotFont = .systemFont(ofSize: look.size)
-        text.dotLeft = look.side + 1
+        text.dotLeft = SimpleTextView.dotLeft(look)
         text.light = look.light
         text.selectedTextAttributes = [.backgroundColor: Palette.selection(light: look.light)]
         text.foldShown = { [weak self] key in self?.openSteps.contains(key) == true ? (self?.foldProgress[key] ?? 1) : 0 }
@@ -2701,13 +3213,93 @@ final class SimpleConversationView: NSView {
         // Claude writes while the person selects: what they selected stays
         // selected (it went at every new word, and nothing could be copied).
         if text.textStorage?.isEqual(to: doc) != true {
-            let selected = text.selectedRange()
+            let selected = text.selectedRange(), old = selected.length > 0 || quoted != nil ? text.string : ""
+            var folded = text.foldedWords
             text.textStorage?.setAttributedString(doc)
-            if selected.length > 0, NSMaxRange(selected) <= doc.length { text.setSelectedRange(selected) }
+            // The words replied to stay lit where they went.
+            quoted = quoted.flatMap { CopyTarget.moved($0, from: old, to: doc.string) }
+            if selected.length > 0 {
+                // The words, not their place: steps folded above moved them.
+                if let now = CopyTarget.moved(selected, from: old, to: doc.string) {
+                    text.setSelectedRange(now)
+                } else {
+                    folded = (old as NSString).substring(with: selected).replacingOccurrences(of: "\u{FFFC}", with: "")
+                    text.setSelectedRange(NSRange(location: 0, length: 0))
+                }
+            }
+            text.foldedWords = folded
         }
         for (key, p) in foldProgress where p < 1 { applyFold(key, p) }
         builtWidth = width
+        paintQuoted()
         return relayout()
+    }
+
+    /// The words the person replies to (17.12): lit in the theme's main hue
+    /// while the reply is open (not as a selection: Костя 17.12), the place
+    /// a click on the reply bar goes to.
+    private(set) var quoted: NSRange?
+
+    func markQuoted(_ range: NSRange?) {
+        let length = (text.string as NSString).length
+        if let old = quoted, NSMaxRange(old) <= length {
+            text.layoutManager?.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+        }
+        quoted = range.flatMap { $0.length > 0 && NSMaxRange($0) <= length ? $0 : nil }
+        paintQuoted()
+    }
+
+    private func paintQuoted() {
+        guard let r = quoted, NSMaxRange(r) <= (text.string as NSString).length else { return }
+        text.layoutManager?.addTemporaryAttribute(.backgroundColor, value: Palette.quoted(light: look.light), forCharacterRange: r)
+    }
+
+    /// Where those words stand in this view, from its top.
+    var quotedRect: NSRect? { quoted.flatMap(rect(of:)) }
+
+    private var flashed: NSRange?
+    private var flashTimer: Timer?
+
+    /// The words a sent prompt replied to, lit a moment and fading (21.12,
+    /// as in Telegram); their place in this view, or nil when they are gone.
+    func flashReplied(_ words: String, before limit: Int) -> NSRect? {
+        guard let r = SimpleTextView.find(words, in: text.string as NSString, before: limit), let lm = text.layoutManager else { return nil }
+        flashTimer?.invalidate()
+        if let old = flashed, NSMaxRange(old) <= (text.string as NSString).length {
+            lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: old)
+        }
+        flashed = r
+        let colour = Palette.quoted(light: look.light)
+        let base = colour.alphaComponent
+        let start = Date()
+        lm.addTemporaryAttribute(.backgroundColor, value: colour, forCharacterRange: r)
+        flashTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self, let lm = self.text.layoutManager, NSMaxRange(r) <= (self.text.string as NSString).length else { return timer.invalidate() }
+                let t = Date().timeIntervalSince(start)
+                guard t > 1.2 else { return }
+                let k = min(1, (t - 1.2) / 0.6)
+                lm.removeTemporaryAttribute(.backgroundColor, forCharacterRange: r)
+                if k < 1 {
+                    lm.addTemporaryAttribute(.backgroundColor, value: colour.withAlphaComponent(base * (1 - k)), forCharacterRange: r)
+                } else {
+                    timer.invalidate()
+                    self.flashed = nil
+                    self.paintQuoted()
+                }
+            }
+        }
+        return rect(of: r)
+    }
+
+    func rect(of r: NSRange) -> NSRect? {
+        guard NSMaxRange(r) <= (text.string as NSString).length,
+              let lm = text.layoutManager, let tc = text.textContainer else { return nil }
+        lm.ensureLayout(for: tc)
+        let glyphs = lm.glyphRange(forCharacterRange: r, actualCharacterRange: nil)
+        let box = lm.boundingRect(forGlyphRange: glyphs, in: tc)
+            .offsetBy(dx: text.textContainerOrigin.x, dy: text.textContainerOrigin.y)
+        return text.convert(box, to: self)
     }
 
     /// The opened steps of a turn at `p` of their height and ink: each frame
@@ -2843,8 +3435,13 @@ final class SimpleReplyBar: NSView {
     static let lines = 2
     static let pad: CGFloat = 6
     var onClose: (() -> Void)?
+    /// A click on the words: the conversation goes to the place replied to (17.12).
+    var onOpen: (() -> Void)?
     private(set) var words = ""
     private var look: SimpleLook?
+    /// The pointer is over the words: they light up, a click goes to them.
+    private(set) var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
+    private var top: CGFloat { bounds.height }
     private let close = IconButton(symbol: IconButton.closeSymbol, label: L("Remove the quote"), motion: .turn, pointSize: IconButton.closePointSize)
 
     override init(frame: NSRect) {
@@ -2897,7 +3494,7 @@ final class SimpleReplyBar: NSView {
     override func layout() {
         super.layout()
         guard let look else { return }
-        close.frame = NSRect(x: bounds.width - look.side - 24, y: (bounds.height - 24) / 2, width: 24, height: 24)
+        close.frame = NSRect(x: bounds.width - look.side - 24, y: (top - 24) / 2, width: 24, height: 24)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -2905,16 +3502,47 @@ final class SimpleReplyBar: NSView {
         look.background.setFill()
         bounds.fill()
         let r = textRect(width: bounds.width, look: look)
-        let text = NSRect(x: r.minX, y: Self.pad, width: r.width, height: bounds.height - Self.pad * 2)
+        let text = NSRect(x: r.minX, y: Self.pad, width: r.width, height: top - Self.pad * 2)
         SimpleLook.claude.setFill()
         NSRect(x: look.side, y: Self.pad - 1, width: Self.line, height: text.height + 2).fill()
-        attributed(look).draw(with: text, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+        let words = NSMutableAttributedString(attributedString: attributed(look))
+        if hovered { words.addAttribute(.foregroundColor, value: look.ink, range: NSRange(location: 0, length: words.length)) }
+        words.draw(with: text, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+
+    // MARK: Hover and click: to the words replied to
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .mouseMoved, .cursorUpdate, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    /// Over the words, not over the ✕.
+    private func overWords(_ event: NSEvent) -> Bool {
+        let p = convert(event.locationInWindow, from: nil)
+        return bounds.contains(p) && !close.frame.insetBy(dx: -4, dy: -4).contains(p) && onOpen != nil
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = overWords(event) }
+    override func mouseMoved(with event: NSEvent) { hovered = overWords(event) }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func cursorUpdate(with event: NSEvent) {
+        if overWords(event) { NSCursor.pointingHand.set() } else { super.cursorUpdate(with: event) }
+    }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if overWords(event) { onOpen?() }
     }
 
     override var isFlipped: Bool { true }
 }
 
 final class SimpleClaudeView: NSView {
+    /// "Reading the conversation…" stands here until its file is read: a
+    /// sleeping window does not take that into its picture, it would stay there.
+    var isReading = false
     let conversation = SimpleConversationView()
     /// A queued prompt's "send now" or "edit" was clicked.
     var onQueued: ((String) -> Void)?
@@ -2924,15 +3552,30 @@ final class SimpleClaudeView: NSView {
     private var builtWidth: CGFloat = -1
     private var themeObserver: NSObjectProtocol?
     private var filesObserver: NSObjectProtocol?
+    /// The names in these words that gave no file when they were laid out.
+    private(set) var plainNames: Set<String> = []
+    /// How many times the words were laid out (tests).
+    private(set) var builds = 0
+    /// Lays the words out again for the files found since.
+    func redrawLinks() { if look != nil { rebuild() } }
+    private var rebuildWaits = false
     /// The folder Claude works in: names it writes are looked for there.
     var folder: () -> String? = { nil }
+    /// The window, when Claude runs on another machine (a mirror, ssh): its
+    /// full paths are files there, copied here by a click (`RemoteFiles`).
+    var remoteWindow: () -> String? = { nil }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        // A file Spotlight found for a name in the conversation: its link.
-        filesObserver = NotificationCenter.default.addObserver(forName: SimpleFiles.found, object: nil, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { if self?.look != nil { self?.rebuild() } }
+        conversation.text.onLetGo = { [weak self] in if self?.rebuildWaits == true { self?.rebuild() } }
+        // A file Spotlight found for a name in this conversation: its link.
+        filesObserver = NotificationCenter.default.addObserver(forName: SimpleFiles.found, object: nil, queue: .main) { [weak self] note in
+            let names = note.object as? Set<String> ?? []
+            MainActor.assumeIsolated {
+                guard let self, self.look != nil, !self.plainNames.isDisjoint(with: names) else { return }
+                LinkRedraws.add(self)
+            }
         }
         // The laid out words carry the theme's accents: lay them out again when it changes.
         themeObserver = NotificationCenter.default.addObserver(forName: .qeeplColorThemeChanged, object: nil, queue: .main) { [weak self] _ in
@@ -2946,6 +3589,22 @@ final class SimpleClaudeView: NSView {
             if key == SimpleDocument.sendQueuedKey || key == SimpleDocument.editQueuedKey { self?.onQueued?(key) } else { self?.toggleSteps(key) }
         }
     }
+
+    /// The room over a short conversation (right after /clear it is most of
+    /// the window) is the conversation's too: a click there comes back to the
+    /// terminal, a drag picks words, the right button has the terminal's
+    /// card. Until 14.12 nobody took them and the canvas under the window did.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let hit = super.hitTest(point)
+        return hit === clip || hit === conversation ? self : hit
+    }
+    override func mouseDown(with event: NSEvent) { conversation.text.mouseDown(with: event) }
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) { conversation.text.rightMouseDown(with: event) }
+    override func rightMouseUp(with event: NSEvent) { conversation.text.rightMouseUp(with: event) }
+    /// As on the words: the first press works with another app in front.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     /// A turn's steps grow in under their line and fold away again (29.11:
     /// smoothly both ways); the words below follow frame by frame.
@@ -3042,6 +3701,8 @@ final class SimpleClaudeView: NSView {
     }
     /// The ✕ of the reply bar was pressed.
     var onQuoteClosed: (() -> Void)?
+    /// The reply bar's words were clicked.
+    var onQuoteOpened: (() -> Void)?
     /// The bar went away: Claude's own rows over its box show again.
     var onQuoteGone: (() -> Void)?
     /// The room the bar takes, growing and shrinking with it.
@@ -3057,6 +3718,7 @@ final class SimpleClaudeView: NSView {
             let bar = replyBar ?? {
                 let b = SimpleReplyBar(frame: .zero)
                 b.onClose = { [weak self] in self?.onQuoteClosed?() }
+                b.onOpen = { [weak self] in self?.onQuoteOpened?() }
                 addSubview(b)
                 replyBar = b
                 return b
@@ -3103,7 +3765,6 @@ final class SimpleClaudeView: NSView {
         enclosingCanvasWindow?.markPictureStale()
     }
 
-    var isMovingQuote: Bool { quoteTimer != nil }
     /// The conversation grew while scrolled back: the driver keeps the words
     /// in sight where they were.
     var onGrow: ((CGFloat) -> Void)?
@@ -3147,11 +3808,24 @@ final class SimpleClaudeView: NSView {
     private func rebuild() {
         enclosingCanvasWindow?.markPictureStale()
         guard let look else { return }
+        // The person is picking words in it: the text stays as it is until
+        // they let go, then shows all that came meanwhile.
+        if conversation.text.isHeld {
+            rebuildWaits = true
+            return applyLift()
+        }
+        rebuildWaits = false
         let old = contentHeight
         builtWidth = bounds.width
+        builds += 1
         SimpleFiles.folder = folder()
+        SimpleFiles.remoteWindow = remoteWindow()
+        SimpleFiles.missed = []
         contentHeight = conversation.build(turns: turns, width: bounds.width, look: look)
+        plainNames = SimpleFiles.missed ?? []
+        SimpleFiles.missed = nil
         SimpleFiles.folder = nil
+        SimpleFiles.remoteWindow = nil
         if lifted > 0, old > 0, contentHeight > old { onGrow?(contentHeight - old) }
         // A new width or theme: the reply bar takes its new height at once.
         if let bar = replyBar, quoteTarget > 0 {
@@ -3168,12 +3842,20 @@ final class SimpleClaudeView: NSView {
     /// above Claude's box.
     /// Negative `lifted`: the conversation's end stands that far above the
     /// view's bottom (the view already covers Claude's "✻" line under it).
-    private func applyLift() {
-        let floor = max(0, -lifted)
+    /// The room under the conversation's end: Claude's line, the quote.
+    private var endPad: CGFloat {
         // Without Claude's line the quote takes the room kept for it: the
         // conversation's end moves up only by what the quote needs more.
-        let room = quoteLineSpot == nil ? max(bottomPad, quoteRoom) : bottomPad + quoteRoom
-        let pad = floor + room, back = max(0, lifted)
+        max(0, -lifted) + (quoteLineSpot == nil ? max(bottomPad, quoteRoom) : bottomPad + quoteRoom)
+    }
+    /// The conversation's part of the view, over the room under its end.
+    var shownHeight: CGFloat { bounds.height - endPad }
+    /// Where the conversation may draw (tests).
+    var conversationClip: NSRect { clip.frame }
+
+    private func applyLift() {
+        let floor = max(0, -lifted)
+        let pad = endPad, back = max(0, lifted)
         // Read back, the quote and Claude's line over it go down with the
         // conversation's end, as Claude's own rows do (11.12: they stood on
         // the window's bottom and the words scrolled under them).
@@ -3193,6 +3875,15 @@ final class SimpleClaudeView: NSView {
         } else {
             quoteLine.isHidden = true
         }
+        // The conversation ends inside the bar, not on its edge: on a zoomed
+        // canvas the two edges shared a pixel, and the words read back showed
+        // in a hairline under the bar (17.12).
+        var clipFrame = bounds
+        if let bar = replyBar, bar.alphaValue >= 1, bar.frame.midY > 0 {
+            clipFrame.origin.y = bar.frame.midY
+            clipFrame.size.height = max(0, bounds.height - bar.frame.midY)
+        }
+        if clip.frame != clipFrame { clip.frame = clipFrame }
         let shown = bounds.height - pad
         let offset = max(0, shown - contentHeight)
         let frame = NSRect(x: 0, y: 0, width: bounds.width, height: max(contentHeight + pad, bounds.height))
@@ -3225,6 +3916,8 @@ final class SimpleViewDriver {
     var stamp: () -> String = { "" }
     /// The conversation; nil when no Claude runs here.
     var turns: () -> [SimpleTurn]? = { nil }
+    /// The conversation is being read from its file on another thread.
+    var reading: () -> Bool = { false }
     /// Prompts waiting in Claude's queue, whole (from its file, on this Mac).
     var queuedWhole: () -> [String] = { [] }
     /// Codex's subscription limits for its line under the box (0.4.285).
@@ -3343,14 +4036,16 @@ final class SimpleViewDriver {
         view.isHidden = true
         let text = view.conversation.text
         text.onPlainClick = { [weak terminal] in terminal?.window?.makeFirstResponder(terminal) }
-        text.onKey = { [weak terminal] event in
+        text.onKey = { [weak terminal, weak text] event in
             guard let terminal else { return }
+            text?.foldedWords = nil
             terminal.window?.makeFirstResponder(terminal)
             terminal.keyDown(with: event)
         }
         (terminal as? PaneTerminalView)?.simpleSelection = { [weak self] in
             guard let self, self.isShown else { return nil }
-            return SimpleTextView.copiedWords(of: self.view.conversation.text)
+            return self.spinnerLine.pickedWords ?? self.view.quoteLine.pickedWords
+                ?? SimpleTextView.copiedWords(of: self.view.conversation.text)
         }
         (terminal as? PaneTerminalView)?.simpleCopy = { [weak self] words in self?.copyFromFile(words) ?? words }
         text.cleanWords = { [weak self] words in self?.copyFromFile(words) }
@@ -3361,6 +4056,17 @@ final class SimpleViewDriver {
         }
         (terminal as? PaneTerminalView)?.simpleDeselect = { [weak self] in
             self?.view.conversation.text.setSelectedRange(NSRange(location: 0, length: 0))
+            self?.spinnerLine.deselect()
+            self?.view.quoteLine.deselect()
+        }
+        for line in [spinnerLine, view.quoteLine] {
+            line.terminal = terminal
+            line.onSelected = { [weak self, weak terminal] in
+                self?.view.conversation.text.setSelectedRange(NSRange(location: 0, length: 0))
+                (terminal as? PaneTerminalView)?.inputSelection?.clear()
+                (terminal as? PaneTerminalView)?.dropHeldSelection()
+                terminal?.selectNone()
+            }
         }
         (terminal as? PaneTerminalView)?.simpleDismissFloating = { [weak self] in self?.dismissFloating() ?? false }
         (terminal as? PaneTerminalView)?.simplePersonTyped = { [weak self] in self?.personTyped() }
@@ -3373,17 +4079,24 @@ final class SimpleViewDriver {
             self.view.conversation.open(ref, from: start, in: window)
         }
         text.onRightClick = { [weak terminal, weak text] event in
-            (terminal as? PaneTerminalView)?.rightClickedLink = text?.link(at: event)
+            let link = text?.linkUnder(event.locationInWindow)
+            (terminal as? PaneTerminalView)?.rightClickFromAbove = true
+            (terminal as? PaneTerminalView)?.rightClickedLink = link?.url
             terminal?.rightMouseDown(with: event)
+            if let text, let link { LinkCard.light(text, link.range, while: CardMenu.current) }
         }
         view.onQueued = { [weak self] key in
             guard let self else { return }
             self.terminal.window?.makeFirstResponder(self.terminal)
             // ctrl+x ctrl+s is Claude's "send now" on any terminal: its
             // ctrl+enter needs the terminal to tell it from Return.
-            if key == SimpleDocument.sendQueuedKey { self.send(Data([0x18, 0x13])) } else { self.selection.takeBackQueued(stop: false) }
+            if key == SimpleDocument.sendQueuedKey { if !self.selection.sendNow() { self.send(Data([0x18, 0x13])) } } else { self.selection.takeBackQueued(stop: false) }
         }
-        text.onSelected = { [weak terminal] in (terminal as? PaneTerminalView)?.inputSelection?.clear() }
+        text.onSelected = { [weak self, weak terminal] in
+            (terminal as? PaneTerminalView)?.inputSelection?.clear()
+            self?.spinnerLine.deselect()
+            self?.view.quoteLine.deselect()
+        }
         text.onRightRelease = { [weak terminal] event in terminal?.rightMouseUp(with: event) }
 
         // Right above the terminal, under the prompt ticks: they stay over it.
@@ -3399,7 +4112,6 @@ final class SimpleViewDriver {
         host.addSubview(spinnerLine, positioned: .above, relativeTo: terminal)
         selection = InputSelection(terminal: terminal, in: host)
         selection.send = { [weak self] data in self?.send(data) }
-        selection.rowHeight = { [weak self] in self?.rowHeight ?? 16 }
         (terminal as? PaneTerminalView)?.inputSelection = selection
         // The terminal moved down under the view ends inside the pane.
         host.clipsToBounds = true
@@ -3416,6 +4128,8 @@ final class SimpleViewDriver {
             self.terminal.window?.makeFirstResponder(self.terminal)
         }
         view.onQuoteGone = { [weak self] in self?.tick() }
+        view.onQuoteOpened = { [weak self] in self?.showQuoted() }
+        view.conversation.text.onReplyClick = { [weak self] words, at in self?.showReplied(words, at: at) }
         view.onGrow = { [weak self] grown in
             guard let self, self.lift > 0 else { return }
             self.lift += grown
@@ -3504,6 +4218,7 @@ final class SimpleViewDriver {
     func reply(quoting words: String) {
         guard !bottomIsMenu else { return }
         terminal.window?.makeFirstResponder(terminal)
+        let picked = view.conversation.text.selectedRange()
         view.conversation.text.setSelectedRange(NSRange(location: 0, length: 0))
         if lift != 0, !floating { floating = true; place() }
         // Codex, agy and a Claude without Qeepl's hooks get the quote typed
@@ -3513,16 +4228,24 @@ final class SimpleViewDriver {
             return
         }
         setQuote(words.trimmingCharacters(in: .whitespacesAndNewlines))
+        view.conversation.markQuoted(picked.length > 0 ? picked : nil)
     }
 
     /// The words the person replies to (0.4.419): they wait over Claude's
     /// box, not in it, until the prompt goes.
     private(set) var replyQuote: String?
-    /// Return was pressed with a quote: Claude's UserPromptSubmit hook takes
-    /// it from here (`takeSentQuote`). Not taken in `quoteWait` (Return picked
-    /// from Claude's list, the box was empty), it comes back over the box.
-    private var quoteSent: (words: String, at: Date)?
-    static let quoteWait: TimeInterval = 4
+    /// Return was pressed with a quote. Claude's UserPromptSubmit hook takes it
+    /// from here (`takeSentQuote`), seconds later on a busy Mac, and until then
+    /// it stays over the box: it leaves the screen only when Claude has it.
+    /// Until 0.4.450 it left at Return and came back after four seconds; a
+    /// hook later than that found nothing, and the message went without it.
+    private var quoteSent: SentQuote?
+    struct SentQuote {
+        var words: String
+        /// What stood in the box at Return, to know the prompt by.
+        var typed: String
+        var at: Date
+    }
     /// The quote can go through Qeepl's hook: a Claude reporting through
     /// hooks, here or on a host that takes quotes.
     var quotesThroughHook: () -> Bool = { false }
@@ -3534,6 +4257,7 @@ final class SimpleViewDriver {
         let words = words.flatMap { $0.isEmpty ? nil : $0 }
         replyQuote = words
         if words != nil { quoteSent = nil }
+        if words == nil { view.conversation.markQuoted(nil) }
         view.showQuote(words)
         // The rows down to Claude's box are covered while a quote shows.
         tick()
@@ -3541,29 +4265,101 @@ final class SimpleViewDriver {
     }
 
     /// The hook asks for the quote of the prompt just sent.
-    func takeSentQuote() -> String? {
-        guard let sent = quoteSent, Date().timeIntervalSince(sent.at) < Self.quoteWait else { return nil }
+    func takeSentQuote(prompt: String? = nil) -> String? {
+        guard let sent = quoteSent,
+              ReplyQuote.belongs(typed: sent.typed, prompt: prompt, age: Date().timeIntervalSince(sent.at)) else { return nil }
         quoteSent = nil
+        if replyQuote == sent.words { setQuote(nil) }
         return sent.words
     }
 
     /// The host's side of a window of the other Mac: its quote came with the Return.
     func quoteArrived(_ words: String) {
-        quoteSent = (words, Date())
+        quoteSent = SentQuote(words: words, typed: typedWords() ?? "", at: Date())
+    }
+
+    /// What the person typed into Claude's box; "" for its grey hint.
+    private func typedWords() -> String? {
+        guard let selection, let text = selection.boxText() else { return nil }
+        return selection.boxIsEmpty ? "" : text
+    }
+
+    /// The other Mac's hook took the quote of this window's mirror when the
+    /// words it went with left the box there.
+    private func mirrorQuoteWent() {
+        guard handQuote != nil, var sent = quoteSent, let now = typedWords() else { return }
+        if sent.typed.isEmpty {
+            if !now.isEmpty { sent.typed = now; quoteSent = sent }
+            return
+        }
+        // A command has no hook to take it, and the quote waits for the words.
+        guard !sent.typed.hasPrefix("/"), !now.contains(sent.typed) else { return }
+        quoteSent = nil
+        if replyQuote == sent.words { setQuote(nil) }
+    }
+
+    /// A prompt on its way: what stood in the box at Return, until it leaves.
+    private var leaving: (typed: String, at: Date)?
+    /// Shown as "Sending…" once it has stood there this long, and no longer
+    /// than Claude waits for its hooks.
+    static let sendingAfter: TimeInterval = 0.8
+    static let sendingLimit: TimeInterval = 30
+
+    private func isSending() -> Bool {
+        guard var going = leaving else { return false }
+        let age = Date().timeIntervalSince(going.at)
+        let now = typedWords() ?? ""
+        // The last letters can reach the box after Return did.
+        if age < Self.sendingAfter, !now.isEmpty, now.hasPrefix(going.typed) {
+            going.typed = now
+            leaving = going
+            return false
+        }
+        guard now == going.typed, age < Self.sendingLimit else { leaving = nil; return false }
+        return true
+    }
+
+    /// A click on the reply bar: the words replied to come to the middle of
+    /// the view, Claude's box staying over the bottom with the quote (17.12).
+    func showQuoted() {
+        guard let rect = view.conversation.quotedRect else { return }
+        show(rect)
+    }
+
+    /// The words a sent prompt replied to come to the middle, lit a moment.
+    func showReplied(_ words: String, at: Int) {
+        guard isShown, let rect = view.conversation.flashReplied(words, before: at) else { return }
+        show(rect)
+    }
+
+    /// `rect` of the conversation to the middle of the view, gliding.
+    func show(_ rect: NSRect) {
+        guard isShown else { return }
+        glideTimer?.invalidate()
+        let from = lift, wasFloating = floating
+        floating = true
+        // `lifted` follows `lift` one to one once it moves at all: two steps find it.
+        var target = lift
+        for _ in 0..<2 {
+            let want = view.contentHeight - view.shownHeight / 2 - rect.midY
+            target = max(0, min(maxLift, target + (want - view.lifted)))
+            lift = target
+            place()
+        }
+        // Back where it was for the glide; at the end the box is in its place either way.
+        lift = from
+        place()
+        floating = wasFloating || target > 0
+        glide(to: target)
     }
 
     /// Esc with a quote over the box drops the quote, as in Telegram; the next
     /// Esc is Claude's.
     func dropQuote() -> Bool {
         guard replyQuote != nil else { return false }
+        quoteSent = nil
         setQuote(nil)
         return true
-    }
-
-    private func quoteNotTaken() {
-        guard let sent = quoteSent, Date().timeIntervalSince(sent.at) >= Self.quoteWait else { return }
-        quoteSent = nil
-        if handQuote == nil, replyQuote == nil { setQuote(sent.words) }
     }
 
     /// "> " before every line, an empty line after: Claude reads it as the
@@ -3580,16 +4376,24 @@ final class SimpleViewDriver {
         // at once but its file only when the turn is cut: it shows in the
         // conversation right away, as sent (10.12: the person saw nothing
         // and could not tell it went).
-        if let typed = selection?.boxText()?.trimmingCharacters(in: .whitespacesAndNewlines),
-           typed.hasPrefix("/"), !typed.contains("\n"), inTurn() {
-            sentCommands.append((typed, Date()))
+        if inTurn(), let command = selection?.commandToRun() {
+            // What was under the box as it went, and a little before: its
+            // list of commands hid the word of the command before (12.12:
+            // "/model" took "Set effort level…" when the list went away).
+            let screen = selection?.screen ?? []
+            let seen = Set(Self.underBox(screen)).union(recentUnder.keys)
+            sentCommands.append(SentCommand(text: command, at: Date(), under: seen))
             if sentCommands.count > 8 { sentCommands.removeFirst() }
         }
         if let words = replyQuote {
-            replyQuote = nil
-            view.showQuote(nil)
-            if let handQuote { handQuote(words) } else { quoteSent = (words, Date()) }
+            quoteSent = SentQuote(words: words, typed: typedWords() ?? "", at: Date())
+            handQuote?(words)
         }
+        // A command or a line break ("\\" before Return) is no prompt going.
+        if lastAgent == "claude", !inTurn(), let typed = typedWords(),
+           !typed.isEmpty, !typed.hasPrefix("/"), !typed.hasPrefix("!"), !typed.hasSuffix("\\") {
+            leaving = (typed, Date())
+        } else { leaving = nil }
         guard floating else { return }
         floating = false
         lift = 0
@@ -3597,7 +4401,81 @@ final class SimpleViewDriver {
     }
 
     /// Commands sent while Claude worked, not yet in Claude's file.
-    private(set) var sentCommands: [(text: String, at: Date)] = []
+    private(set) var sentCommands: [SentCommand] = []
+
+    struct SentCommand {
+        var text: String
+        var at: Date
+        /// The lines under Claude's box as it was sent, and just before.
+        var under: Set<String>
+        /// What Claude said of it ("Set effort level to high…", "Kept model
+        /// as Opus 5.5"): while it works it says so for a moment under its
+        /// box, under the view's edge (12.12: "no word whether the command
+        /// went through").
+        var result: String?
+    }
+
+    /// The lines under Claude's box: its status line and those below it.
+    /// The status line's own words count from its right part on, after a
+    /// wide gap, where Claude puts a word of its own.
+    nonisolated static func underBox(_ rows: [String]) -> [String] {
+        guard let upper = ClaudeScreen.ruleRow(rows),
+              let lower = ((upper + 1)..<rows.count).first(where: { ClaudeScreen.isRule(rows[$0]) }) else { return [] }
+        var out: [String] = []
+        for (k, row) in rows[(lower + 1)...].enumerated() {
+            if k < 2 {
+                // The status line and the mode line: their right part.
+                guard let gap = row.range(of: #"\S\s{4,}(\S.*)$"#, options: .regularExpression) else { continue }
+                let right = row[gap].dropFirst().trimmingCharacters(in: .whitespaces)
+                if !right.isEmpty { out.append(right) }
+            } else {
+                let line = row.trimmingCharacters(in: .whitespaces)
+                if !line.isEmpty, !ClaudeScreen.isListRow(row) { out.append(line) }
+            }
+        }
+        return out
+    }
+
+    /// Claude's word on a command just sent: a new line under its box,
+    /// not another command's. One that names the command ("Set effort
+    /// level…" for /effort, "Kept model as…" for /model) at once; any other
+    /// only once the box has settled (`late`): the effort mark on the status
+    /// line changes with /effort ("● high · may wait for your next
+    /// message") and is no word on it (12.12).
+    nonisolated static func commandResult(command: String, before: Set<String>, taken: Set<String> = [], now: [String], late: Bool = true) -> String? {
+        let name = String((command.split(separator: " ").first ?? "").dropFirst()).lowercased()
+        let new = now.filter { line in
+            !before.contains(line) && !taken.contains(line) && !line.hasPrefix("/") && line.count > 3
+                && !line.contains("· /effort") && line.range(of: effortMark, options: .regularExpression) == nil
+        }
+        if !name.isEmpty, let own = new.first(where: { $0.lowercased().contains(name) }) { return own }
+        return late ? new.first : nil
+    }
+
+    /// Claude's effort mark on its status line: "◐ medium", "● high · …".
+    nonisolated private static let effortMark = #"^[◐◑◒◓●○◉⬤◯]\s*(low|medium|high|xhigh|max)\b"#
+
+    /// The lines under Claude's box in the last half minute.
+    private var recentUnder: [String: Date] = [:]
+
+    func noteCommandResults(_ screen: [String]) {
+        let now = Self.underBox(screen)
+        let at = Date()
+        recentUnder = recentUnder.filter { at.timeIntervalSince($0.value) < 30 }
+        guard sentCommands.contains(where: { $0.result == nil }) else {
+            for line in now { recentUnder[line] = at }
+            return
+        }
+        guard !now.isEmpty else { return }
+        for k in sentCommands.indices where sentCommands[k].result == nil && at.timeIntervalSince(sentCommands[k].at) < 20 {
+            let taken = Set(sentCommands.compactMap(\.result))
+            if let said = Self.commandResult(command: sentCommands[k].text, before: sentCommands[k].under, taken: taken,
+                                             now: now, late: at.timeIntervalSince(sentCommands[k].at) > 1.5) {
+                sentCommands[k].result = said
+            }
+        }
+        for line in now { recentUnder[line] = at }
+    }
 
     /// Puts each command sent while Claude worked after the turn it was
     /// typed in, until Claude's file has it (then the file's own turn shows).
@@ -3612,6 +4490,8 @@ final class SimpleViewDriver {
             var turn = SimpleTurn(prompt: sent.text)
             turn.local = true
             turn.at = sent.at
+            // Drawn as Claude's file draws a command's output, once it has it.
+            turn.answer = sent.result.map(ClaudeTranscript.fenced)
             var at = turns.count
             while at > 0, let began = turns[at - 1].at, began > sent.at { at -= 1 }
             turns.insert(turn, at: at)
@@ -3645,6 +4525,25 @@ final class SimpleViewDriver {
             place()
         }
         return draw(showsStart)
+    }
+
+    /// Draws the window read `y` points further back than it stands (a guest of
+    /// a shared canvas, 0.4.470), then goes back to where it was. `total`: the
+    /// length the guest saw last; what Claude wrote since lies under the words
+    /// they read, so their place moves up by it.
+    func peek<T>(y: CGFloat, total: CGFloat?, _ draw: (_ y: CGFloat, _ total: CGFloat) -> T) -> T {
+        guard isShown else { return draw(0, 0) }
+        let old = lift
+        let grown = y > 0 ? max(0, totalHeight - (total ?? totalHeight)) : 0
+        lift = max(0, min(maxLift, old + y + grown))
+        if lift != old { place() }
+        defer {
+            if lift != old {
+                lift = old
+                place()
+            }
+        }
+        return draw(lift - old, totalHeight)
     }
 
     /// The conversation's first words are in the window: the words show the
@@ -3746,6 +4645,13 @@ final class SimpleViewDriver {
     /// Look again on the next tick, even if nothing seems to have changed.
     func reset() { seen = "" }
 
+    /// Its file has been read (`reading`): the words come now, not at the clock's next look.
+    func conversationRead() {
+        seen = ""
+        lastTick = .distantPast
+        tick()
+    }
+
     /// Which window this is, for the log.
     var label: () -> String = { "" }
     /// Why the view is not shown (29.11: the other Mac's copy of a window
@@ -3804,7 +4710,16 @@ final class SimpleViewDriver {
         let trailing = CGFloat(blankRows) * cell + rest
         // Codex's last row is under its line, which ours covers: nothing to
         // press down, or our line lost its air under it at the window's edge (30.11).
-        let down = !isShown || footerFound != nil ? 0 : min(max(0, trailing - round(cell * 0.9)), max(0, base.height - CGFloat(coveredRows + 3) * cell))
+        let air = round(cell * 0.9)
+        var down: CGFloat = 0
+        if isShown, footerFound == nil {
+            down = min(max(0, trailing - air), max(0, base.height - CGFloat(coveredRows + 3) * cell))
+            // No blank row under Claude (an ssh server's Claude) and the rows
+            // fill the terminal to the pixel (a window of the other Mac): the
+            // mode line sat on the window's edge (17.12). The terminal goes up
+            // instead, its top rows under the view, for the same air.
+            if trailing < air, coveredRows > 0 { down = -min(air - trailing, CGFloat(coveredRows) * cell) }
+        }
         var frame = base
         frame.origin.y -= down
         if terminal.frame.origin != frame.origin {
@@ -3820,7 +4735,9 @@ final class SimpleViewDriver {
         // Mac (29.11: a gap of lines stood between the title bar and the
         // pinned prompt, with words scrolling through it).
         let paneTop = terminal.superview?.bounds.maxY ?? (base.maxY + Self.topGap)
-        let above = !isShown ? 0 : max(0, paneTop - Self.topGap - base.maxY)
+        var above = !isShown ? 0 : max(0, paneTop - Self.topGap - base.maxY)
+        // Moved up, the terminal's top row stays under the view up to the pane's top.
+        if down < 0 { above = max(above, min(-down, max(0, paneTop - base.maxY))) }
         paneHeight = base.height + above
         restHeight = h + above
         // Read back, Claude's whole bottom slides out under the window's
@@ -3972,7 +4889,9 @@ final class SimpleViewDriver {
             spinnerLine.isHidden = false
         } else {
             spinnerLine.isHidden = true
+            spinnerLine.deselect()
         }
+        if view.quoteLine.isHidden { view.quoteLine.deselect() }
     }
 
     /// A row of Claude's working line wrapped under its first. Claude starts
@@ -4082,7 +5001,6 @@ final class SimpleViewDriver {
     }
 
     func tick() {
-        if quoteSent != nil { quoteNotTaken() }
         // The window shows its picture while the canvas moves: nothing to
         // look at, and hiding the view now would flash the raw terminal when
         // the picture goes (30.11).
@@ -4132,10 +5050,21 @@ final class SimpleViewDriver {
         let rows = terminal.terminalDimensions.rows
         // Scrolled back into history: the person reads the real terminal.
         let atEnd = !terminal.canScroll || terminal.scrollPosition >= 0.999
-        let key = "\(stamp())|\(rows)|\(Int(terminal.frame.width))x\(Int(terminal.frame.height))|\(light())|\(terminal.font.pointSize)|\(atEnd)|\(startingUp ?? "")|\(view.replyBar != nil)"
+        mirrorQuoteWent()
+        let sending = isSending()
+        let key = "\(sending)|\(stamp())|\(rows)|\(Int(terminal.frame.width))x\(Int(terminal.frame.height))|\(light())|\(terminal.font.pointSize)|\(atEnd)|\(startingUp ?? "")|\(view.replyBar != nil)"
         guard key != seen else { return }
         guard var turns = turns() else { hasConversation = false; return hide("no conversation (Claude's file, or the other Mac's talk)") }
         hasConversation = true
+        // Its file is being read: what stands here stays till then, and a
+        // window that has nothing yet covers the raw terminal and says so.
+        if reading() {
+            if isShown { return }
+            turns = [SimpleTurn(prompt: "", reading: true)]
+            view.isReading = true
+        } else {
+            view.isReading = false
+        }
         // Esc before Claude began gave the prompt back to the box; its file
         // still has it, as if sent. Plain Claude takes it off the screen, so
         // the view drops it too, also once the person changed it in the box
@@ -4177,7 +5106,13 @@ final class SimpleViewDriver {
         // Starting, the whole terminal is under the conversation: the old box
         // above the restore mark and what the program prints before its own.
         if startingUp != nil { bottom = .input(top: rows); codex = false; agy = false }
-        if !codex, startingUp == nil { followRewind(screen, bottom: bottom, turns: &turns) }
+        // Claude's detailed transcript (ctrl+o; ctrl+r before Claude 2):
+        // the view stays over it as over a start, and says Esc goes back. It
+        // let the raw transcript through, and the person's keys did nothing
+        // until Esc (a tester, 17.12).
+        let transcript = startingUp == nil && bottom == .none && !turns.isEmpty && ClaudeScreen.isTranscript(screen)
+        if transcript { bottom = .input(top: rows) }
+        if !codex, startingUp == nil, !transcript { followRewind(screen, bottom: bottom, turns: &turns) }
         switch bottom {
         case .input(let top) where codex:
             wanted = top
@@ -4197,13 +5132,17 @@ final class SimpleViewDriver {
                     turns.append(SimpleTurn(prompt: ""))
                 }
             }
+            noteCommandResults(screen)
             placeSentCommands(&turns)
             // Prompts waiting in Claude's queue: shown as prompts, quieter.
             if let waiting = ClaudeScreen.queued(screen, from: top) {
                 wanted = waiting.spinner
                 let whole = queuedWhole()
+                let compacting = ClaudeScreen.isCompacting(screen)
                 turns += waiting.prompts.map { shown in
-                    SimpleTurn(prompt: whole.first { Self.same($0, shown) } ?? shown, queued: true)
+                    var turn = SimpleTurn(prompt: whole.first { Self.same($0, shown) } ?? shown, queued: true)
+                    turn.afterCompact = compacting
+                    return turn
                 }
             } else {
                 wanted = top
@@ -4217,6 +5156,7 @@ final class SimpleViewDriver {
             // for a moment between steps, and a line of ours coming and going
             // with it moved the conversation (03.12).
             let spinning = screen[min(wanted, screen.count)...].contains(where: ClaudeScreen.isSpinner)
+            if sending, !spinning, !turns.isEmpty { turns[turns.count - 1].sending = true }
             let busy = screen.suffix(4).contains { $0.contains("esc to interrupt") } || (inTurn() && turns.last?.answer == nil)
             if busy, !spinning {
                 let since = lineGoneSince ?? Date()
@@ -4255,6 +5195,10 @@ final class SimpleViewDriver {
         unknownSince = nil
         if let program = startingUp, !turns.isEmpty {
             turns[turns.count - 1].starting = program
+            turns[turns.count - 1].working = false
+        }
+        if transcript {
+            turns[turns.count - 1].transcript = true
             turns[turns.count - 1].working = false
         }
         lastTurns = turns.count
@@ -4326,7 +5270,7 @@ final class SimpleViewDriver {
             view.quoteLine.font = terminal.font
             view.quoteLine.cellWidth = TerminalCell.size(terminal).width
             view.quoteLine.cellHeight = rowHeight
-            view.quoteLine.cells = SpinnerLineView.joined((line.row..<(line.row + line.rows)).map {
+            view.quoteLine.show((line.row..<(line.row + line.rows)).map {
                 SpinnerLineView.cells(of: terminal, row: $0, look: look)
             }, columns: terminal.terminalDimensions.cols)
             view.quoteLineSpot = (CGFloat(rule - line.row - line.rows) * rowHeight, CGFloat(line.rows) * rowHeight)
@@ -4342,7 +5286,7 @@ final class SimpleViewDriver {
                 spinnerSpan = (wanted, rows)
                 let look = TerminalLook.of(light: light())
                 spinnerLine.background = look.background
-                spinnerLine.cells = SpinnerLineView.joined((wanted..<(wanted + rows)).map {
+                spinnerLine.show((wanted..<(wanted + rows)).map {
                     SpinnerLineView.cells(of: terminal, row: $0, look: look)
                 }, columns: terminal.terminalDimensions.cols)
             }
@@ -4377,8 +5321,8 @@ final class SimpleViewDriver {
         if let found = footerFound { footerModel = found.model }
         if let found = footerFound {
             let simpleLook = SimpleLook(light: light(), size: terminal.font.pointSize + 1, background: look.background, ink: look.foreground)
-            let words = NSMutableAttributedString(string: CodexLimits.line(model: found.model, status: codexStatus()) + " · ",
-                                                  attributes: [.font: terminal.font, .foregroundColor: simpleLook.dim])
+            let words = CodexLimits.painted(model: found.model, status: codexStatus(), font: terminal.font, ink: simpleLook.dim, light: light())
+            words.append(NSAttributedString(string: " · ", attributes: [.font: terminal.font, .foregroundColor: simpleLook.dim]))
             words.append(NSAttributedString(string: "Codex", attributes: [.font: terminal.font, .foregroundColor: simpleLook.link]))
             codexFooter.line = words
             codexFooter.background = look.background
@@ -4445,8 +5389,6 @@ final class SimpleClock {
     func remove(_ driver: SimpleViewDriver) {
         entries.removeAll { $0.driver == nil || $0.driver === driver }
     }
-
-    var count: Int { entries.filter { $0.driver != nil }.count }
 
     private func fire() {
         guard !Self.cameraMoving else { return }

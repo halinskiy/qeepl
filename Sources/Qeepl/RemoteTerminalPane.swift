@@ -71,7 +71,7 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
             var rows: [[CardItem]] = []
             if let t = terminal as? PaneTerminalView { rows.append(t.editCardItems()) }
             rows.append(TerminalPane.fontCardItems { self?.onFontChange?($0) })
-            if let w = self?.enclosingCanvasWindow { rows.append([w.lockCardItem()]) }
+            if let w = self?.enclosingCanvasWindow { rows.append(w.windowCardItems()) }
             return rows
         }
 
@@ -85,9 +85,8 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
         // The simple view, from the turns the host sends (0.4.245).
         simple = SimpleViewDriver(terminal: terminal, marks: promptMarks, in: self)
         simple.selection.pastesFiles = false
-        // Letters shown before the host echoes them (LocalEcho) stay off: the
-        // cursor SwiftTerm reports lags Claude's redraws, and the guesses
-        // landed on the wrong row with a second cursor (29.11).
+        // Claude on the other Mac: its full paths are files there.
+        simple.view.remoteWindow = { [weak self] in self?.enclosingCanvasWindow?.id }
         simple.enabled = { [weak self] in self?.showsSimple ?? false }
         // Codex's limits come from the other Mac with the window's status numbers.
         simple.codexStatus = { [weak self] in self?.enclosingCanvasWindow?.claudeStatus }
@@ -132,8 +131,6 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
     /// A picture of the conversation came from the host: laid out again.
     func picturesArrived() { talkVersion &+= 1 }
     private(set) var simple: SimpleViewDriver!
-    /// Letters typed here show before the host echoes them (mosh's idea).
-    private(set) var echo: LocalEcho!
     var showsSimple: Bool { TerminalPane.simpleEnabled }
 
     override func viewDidMoveToWindow() {
@@ -158,7 +155,6 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
         if terminal.frame != frame { terminal.frame = frame }
         if promptMarks.frame != frame { promptMarks.frame = frame }
         simple?.place()
-        echo?.draw()
     }
 
     override func layout() {
@@ -207,7 +203,6 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
         terminal.enclosingCanvasWindow?.contentChanged()
         if burstBytes >= 2048 { onBurst?() }
         if burstBytes >= 1024 { ActivityCenter.shared.outputSeen() }
-        echo?.hostOutput()
         simple?.outputArrived()
     }
 
@@ -251,11 +246,11 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
     func send(source: TerminalView, data: ArraySlice<UInt8>) {
         if replaying { return }
         burstBytes = 0
-        if TerminalPane.isEscape(data), simple?.dismissFloating() == true { return }
+        enclosingCanvasWindow?.typedWhileLoading(data)
+        if TerminalPane.isEscape(data), !TerminalPane.isMetaPrefix(NSApp.currentEvent), simple?.dismissFloating() == true { return }
         onUserInput?()
         if data.elementsEqual([0x0D]) { simple?.personSent() }
         if TerminalPane.isTyping(data) || TerminalPane.isPaste(data) || TerminalPane.isErasing(data) { simple?.personTyped() }
-        echo?.typed(data)
         onInput?(Data(TerminalKeyboard.compatibleControlKeys(data)))
     }
 
@@ -276,8 +271,9 @@ final class RemoteTerminalPane: NSView, TerminalViewDelegate {
 
     func clipboardCopy(source: TerminalView, content: Data) {
         if let text = String(data: content, encoding: .utf8) {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            // A program's own copy speaks up only where the person is: one
+            // working in the background may copy whenever it likes.
+            CopyTarget.put(text, quiet: source.window?.firstResponder !== source)
         }
     }
 

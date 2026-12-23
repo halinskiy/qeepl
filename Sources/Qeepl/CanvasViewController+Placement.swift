@@ -206,6 +206,12 @@ extension CanvasViewController {
             guard mayDock(w.id, target.id) else {
                 return ["ok": false, "error": "these two cannot dock: two terminals, or a note and a Claude terminal, both awake"]
             }
+            // Nodes: the two link where they stand.
+            if DockMode.isNodes {
+                dock(w.id, target.id)
+                Log.info("link", "agent linked \(w.id.prefix(8)) to \(target.id.prefix(8))")
+                return ["ok": true, "docked": true]
+            }
             var reply: [String: Any] = ["ok": true]
             if linkCandidateSeam(w.id, target.id) == nil {
                 // Who moves: asked (`self` / `other`), else the one with no

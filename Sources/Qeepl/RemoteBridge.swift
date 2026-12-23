@@ -25,6 +25,8 @@ final class RemoteBridge {
     }
 
     static let shared = RemoteBridge()
+    /// The provider of the last picture set by the other Mac, kept while it is on the pasteboard.
+    static var lazyTIFF: LazyTIFF?
     weak var controller: CanvasViewController?
 
     static let serviceType = "_qeepl._tcp"
@@ -224,6 +226,28 @@ final class RemoteBridge {
         switch obj["cmd"] as? String {
         case "file-begin", "file-chunk", "file-end", "file-commit", "file-cancel":
             handleFileTransfer(obj, from: conn)
+        case "file-read":
+            // A path a window here wrote, clicked on the other Mac (17.12).
+            let rid = obj["rid"] as? String ?? ""
+            RemoteFiles.shared.serve(obj, controller: controller) { [weak self, weak conn] fields in
+                guard let self, let conn, self.connections.contains(where: { $0 === conn }) else { return }
+                conn.send(fields.merging(["event": "file-part", "rid": rid]) { a, _ in a })
+            }
+        case "file-read-stop":
+            // The person cancelled that copy on the other Mac (18.12).
+            RemoteFiles.shared.stopServing(obj)
+        case "dock-mode":
+            // The client's docking mode, ours back: the later one wins (0.4.484).
+            controller?.receiveDockMode(obj)
+            conn.send(["event": "dock-mode"].merging(DockMode.wire) { a, _ in a })
+        case "account-names":
+            // The client's names of the Claude subscriptions, ours back (17.12).
+            AccountNames.shared.receive(obj["names"], from: conn.peerID ?? "client")
+            conn.send(["event": "account-names", "names": AccountNames.shared.wire])
+        case "account-limits":
+            // What the client knows of the subscriptions' limits, ours back (19.12).
+            AccountLimits.shared.receive(obj["limits"])
+            conn.send(["event": "account-limits", "limits": AccountLimits.shared.wire()])
         case "remote-attach":
             attachSubscriber(conn)
         case "input":
@@ -262,7 +286,7 @@ final class RemoteBridge {
             // a note) side by side.
             guard let controller, let a = obj["a"] as? String, let b = obj["b"] as? String else { return }
             if obj["cmd"] as? String == "unlink" {
-                controller.unlink(TerminalLink(a: a, b: b))
+                controller.unlink(TerminalLink(a: a, b: b), toast: false)
                 Log.info("remote", "client \(conn.displayName) undocked \(a.prefix(8)) x \(b.prefix(8))")
                 return
             }
@@ -279,7 +303,7 @@ final class RemoteBridge {
                 Log.warn("remote", "client \(conn.displayName) could not dock \(a.prefix(8)) and \(b.prefix(8))")
                 return
             }
-            controller.link(a, b)
+            controller.link(a, b, toast: false)
             Log.info("remote", "client \(conn.displayName) docked \(a.prefix(8)) <-> \(b.prefix(8))")
 
         case "lock":
@@ -442,10 +466,12 @@ final class RemoteBridge {
                 let item = NSPasteboardItem()
                 item.setData(data, forType: .png)
                 // Some consumers only look for TIFF (the type a local
-                // screenshot would also carry).
-                if let tiff = NSBitmapImageRep(data: data)?.tiffRepresentation {
-                    item.setData(tiff, forType: .tiff)
-                }
+                // screenshot would also carry): promised, made only when one
+                // asks (22.12: made at once it took the main thread a long
+                // moment for a big picture, the terminals stood still).
+                let tiff = LazyTIFF(png: data)
+                Self.lazyTIFF = tiff
+                item.setDataProvider(tiff, forTypes: [.tiff])
                 pb.clearContents()
                 pb.writeObjects([item])
             } else if kind == "text", let s = String(data: data, encoding: .utf8) {
@@ -620,7 +646,7 @@ final class RemoteBridge {
         Log.info("remote", "\(name) runs \(clientVer), this Mac \(Self.appVersion): updating")
         Telemetry.shared.track("remote_version_catchup")
         if UpdateController.shared.checkNow() {
-            Toast.shared.show(L("%@ runs Qeepl %@: updating this Mac too", "\(name)", "\(clientVer)"), kind: .info, duration: 6)
+            Toast.shared.show(L("Updating to Qeepl %2$@", "\(name)", "\(clientVer)"), kind: .info, duration: 6)
         }
     }
 
@@ -679,7 +705,7 @@ final class RemoteBridge {
                 "x": t.frame.minX, "y": t.frame.minY, "w": t.frame.width, "h": t.frame.height]
     }
 
-    private func terminalSnapshots() -> [[String: Any]] {
+    func terminalSnapshots() -> [[String: Any]] {
         guard let controller else { return [] }
         return controller.canvasWindows.compactMap { w in
             guard w.kind == .terminal, let pane = w.contentPane as? TerminalPane else { return nil }
@@ -693,8 +719,8 @@ final class RemoteBridge {
                 // guess "Done" from a redraw after a reconnect (0.4.89).
                 "hooked": w.hookDriven,
                 // What its agent is doing now (0.4.384): a mirror made after a restart missed the event, and a Claude
-                // that was thinking showed as idle there until its next hook.
-                "agent": w.agentState.rawValue,
+                // that was thinking showed as idle there until its next hook. Never the guess by output (19.12).
+                "agent": w.toldAgentState.rawValue,
                 // Claude runs here even when its hooks are quiet (0.4.131),
                 // or sleeps here and comes back with its terminal (0.4.176).
                 "claude": pane.isClaudeTerminal,
@@ -706,6 +732,7 @@ final class RemoteBridge {
                 // their colors for it (0.4.94; older clients stay dark).
                 "light": pane.isLight,
                 "locked": w.isLocked,
+                "loading": w.loading?.dict ?? [:],
                 "x": w.frame.minX, "y": w.frame.minY,
                 "w": w.frame.width, "h": w.frame.height,
                 "buffer": pane.outputRing.base64EncodedString(),
@@ -867,6 +894,12 @@ final class RemoteBridge {
         broadcast(event)
     }
 
+    /// A terminal here is waking up, or is up: its mirrors cover themselves too (0.4.477; older Macs ignore it).
+    func loadingChanged(_ w: CanvasWindowView) {
+        guard !subscribers.isEmpty else { return }
+        broadcast(["event": "loading", "id": w.id].merging(w.loading.map { ["loading": $0.dict] } ?? [:]) { _, new in new })
+    }
+
     /// Claude came up in a terminal here (a sleeping one woke and resumed it,
     /// or someone started it in a shell): the mirrors learn it, or the other
     /// Mac would not dock a note to it until its hooks spoke (0.4.176,
@@ -940,6 +973,21 @@ final class RemoteBridge {
 
     /// Claude's model, context and limits under the mirror too (0.4.200;
     /// older clients skip the event).
+    /// Our names of the Claude subscriptions changed: the clients hear them.
+    func dockModeChanged() {
+        guard !subscribers.isEmpty else { return }
+        broadcast(["event": "dock-mode"].merging(DockMode.wire) { a, _ in a })
+    }
+
+    func accountNamesChanged() {
+        broadcast(["event": "account-names", "names": AccountNames.shared.wire])
+    }
+
+    /// A subscription's limits are newer here: the clients hear them.
+    func accountLimitsChanged() {
+        broadcast(["event": "account-limits", "limits": AccountLimits.shared.wire()])
+    }
+
     func claudeStatusChanged(_ w: CanvasWindowView) {
         guard w.kind == .terminal, !w.isMirror else { return }
         broadcast(["event": "claude-status", "id": w.id, "status": w.claudeStatus?.dict ?? [:]])
@@ -977,5 +1025,16 @@ final class RemoteBridge {
         guard let data = try? JSONSerialization.data(withJSONObject: knownClients,
                                                      options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: clientsURL, options: .atomic)
+    }
+}
+
+/// The TIFF of a picture set on the pasteboard by the other Mac, made when
+/// something asks for it.
+final class LazyTIFF: NSObject, NSPasteboardItemDataProvider {
+    let png: Data
+    init(png: Data) { self.png = png }
+    func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+        guard type == .tiff, let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation else { return }
+        item.setData(tiff, forType: .tiff)
     }
 }

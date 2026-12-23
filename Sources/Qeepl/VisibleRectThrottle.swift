@@ -37,8 +37,6 @@ enum VisibleRectThrottle {
         init(_ layer: AnyObject) { self.layer = layer }
     }
 
-    static var installed: Bool { original != nil }
-
     static func install() {
         guard original == nil,
               ProcessInfo.processInfo.environment["QEEPL_VISIBLE_RECT_THROTTLE"] == "1",

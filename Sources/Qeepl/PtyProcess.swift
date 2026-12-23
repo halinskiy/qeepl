@@ -49,6 +49,16 @@ final class PtyProcess {
         self.delegate = delegate
     }
 
+    /// A terminal let go before its shell had ended: the pty goes with it.
+    /// The source held the pty open and fired for output nobody read, each
+    /// such terminal burning a core until Qeepl quit (14.12, found as seven
+    /// cores of a test run).
+    deinit {
+        guard let r = run else { return }
+        r.readSource?.cancel()
+        r.writeChannel?.close(flags: .stop)
+    }
+
     /// The pty master, -1 without a shell.
     var childfd: Int32 { run.map { $0.finished ? -1 : $0.fd } ?? -1 }
     /// 0 without a shell.
@@ -122,7 +132,9 @@ final class PtyProcess {
 
         let exit = DispatchSource.makeProcessSource(identifier: r.pid, eventMask: .exit, queue: .main)
         exit.setEventHandler { [weak self, weak r] in
-            guard let self, let r else { return }
+            guard let r else { return }
+            // Its terminal is gone already: `terminate` still asks whether it ended.
+            guard let self else { r.exited = true; return }
             self.processExited(r)
         }
         r.exitSource = exit
@@ -207,8 +219,8 @@ final class PtyProcess {
         let fg = r.finished ? -1 : tcgetpgrp(r.fd)
         if fg > 1, fg != getpgrp() { kill(-fg, SIGHUP) }
         kill(r.pid, SIGHUP)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak r] in
-            guard let r, !r.exited else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            guard !r.exited else { return }
             if fg > 1, fg != getpgrp() { kill(-fg, SIGKILL) }
             kill(r.pid, SIGKILL)
             Log.info("window", "terminal process \(r.pid) did not exit on SIGHUP, killed")

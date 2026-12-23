@@ -306,9 +306,9 @@ final class ActivityCenter: NSObject, NSMenuDelegate, UNUserNotificationCenterDe
     @objc private func installHooks() {
         do {
             try ClaudeHooks.install()
-            Toast.shared.show(L("Claude Code hooks added. New Claude sessions report their state"), kind: .success)
+            Toast.shared.show(L("Claude Code hooks added"), kind: .success)
         } catch {
-            Toast.shared.show(L("Could not update the Claude Code settings: %@", "\(error.localizedDescription)"), kind: .error)
+            Toast.shared.show(L("Couldn't update Claude settings", "\(error.localizedDescription)"), kind: .error)
         }
     }
 
@@ -409,6 +409,9 @@ enum ClaudeHooks {
     static let command = "[ -z \"$QEEPL_WINDOW_ID\" ] || qeeplctl agent-hook >/dev/null 2>&1 || true"
     /// Sync, unlike the rest: its stdout adds context to the prompt, so a
     /// linked Claude knows its partner (`qeeplctl link-context`, 0.4.66).
+    /// On a Mac with a load of 30 the hook took seven seconds to start, and
+    /// at three Claude had given up on it: Reply's quote was lost (0.4.450).
+    static let linkTimeout = 20
     static let linkCommand = "[ -z \"$QEEPL_WINDOW_ID\" ] || qeeplctl link-context 2>/dev/null || true"
     /// Sync too: a Claude docked to a note gets the person's new answers
     /// after its steps and is held at Stop while one waits (0.4.108).
@@ -586,6 +589,26 @@ enum ClaudeHooks {
     static let statusRefresh = 60
 
     /// Adds one async hook per event, keeping everything already there.
+    /// The prompt hook an older Qeepl installed, with today's timeout; nil
+    /// when nothing has to change. One the person made longer stays.
+    static func withLinkTimeout(_ groups: [[String: Any]]) -> [[String: Any]]? {
+        var changed = false
+        let out = groups.map { group -> [String: Any] in
+            guard let hooks = group["hooks"] as? [[String: Any]] else { return group }
+            var group = group
+            group["hooks"] = hooks.map { hook -> [String: Any] in
+                guard (hook["command"] as? String)?.contains("qeeplctl link-context") == true,
+                      let now = hook["timeout"] as? Int, now < linkTimeout else { return hook }
+                var hook = hook
+                hook["timeout"] = linkTimeout
+                changed = true
+                return hook
+            }
+            return group
+        }
+        return changed ? out : nil
+    }
+
     /// Idempotent; the first run leaves a backup next to the file.
     static func install(into url: URL) throws {
         var root: [String: Any] = [:]
@@ -625,8 +648,11 @@ enum ClaudeHooks {
             }
         }
         if !hasLink {
-            prompt.append(["matcher": "", "hooks": [["type": "command", "command": linkCommand, "timeout": 3]]])
+            prompt.append(["matcher": "", "hooks": [["type": "command", "command": linkCommand, "timeout": linkTimeout]]])
             hooks["UserPromptSubmit"] = prompt
+            added = true
+        } else if let longer = withLinkTimeout(prompt) {
+            hooks["UserPromptSubmit"] = longer
             added = true
         }
         for event in noteEvents {

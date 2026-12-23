@@ -4,13 +4,14 @@ import Foundation
 /// (the Air on another network, the Pro's bot took me for away
 /// all day and sent every poll and "finished"). Each Mac with the Share Note
 /// key tells the share worker (`/api/person`) when the person last touched it,
-/// at most once a minute and only while touched; the Mac running the bot reads
-/// it once a minute while it is itself quiet, and `TelegramBot.personAway`
-/// counts it like the other Mac's `load`.
+/// every five minutes and only while touched; the Mac running the bot reads
+/// it only when it is about to take the person for away and does not see the
+/// other Mac itself, and `TelegramBot.personAway` counts it like the other
+/// Mac's `load`.
 @MainActor
 enum PersonRelay {
-    static let postEvery: TimeInterval = 60
-    static let readEvery: TimeInterval = 60
+    static let postEvery: TimeInterval = 300
+    static let readEvery: TimeInterval = 300
     private static var postedAt: Date?
     private static var readAt: Date?
     private static var reading = false
@@ -26,16 +27,22 @@ enum PersonRelay {
         guard ProcessInfo.processInfo.environment["QEEPL_SUPPORT_DIR"] == nil,
               let key = NoteShare.shared.writeKey else { return }
         let idle = PersonIdle.seconds()
-        if idle < postEvery, postedAt.map({ now.timeIntervalSince($0) >= postEvery }) ?? true {
+        if idle < postEvery, postedAt.map({ now.timeIntervalSince($0) >= postEvery }) ?? true, WorkerBudget.spend(now: now) {
             postedAt = now
             let at = ((now.timeIntervalSince1970 - idle) * 1000).rounded()
             send(key: key, body: ["mac": RemoteBridge.advertisedName, "at": at])
         }
-        // Nothing to decide while this Mac is in use.
-        if botRunning, idle >= 600, !reading, readAt.map({ now.timeIntervalSince($0) >= readEvery }) ?? true {
+        if botRunning, !reading, readAt.map({ now.timeIntervalSince($0) >= readEvery }) ?? true,
+           needsToRead(idle: idle, otherSeen: RemoteClient.shared.hostLoad.map { now.timeIntervalSince($0.at) }), WorkerBudget.spend(now: now) {
             readAt = now
             send(key: key, body: nil)
         }
+    }
+
+    /// Nothing to decide while this Mac was in use lately, and nothing to ask
+    /// while it hears the other one itself (`otherSeen`: how old that word is).
+    static func needsToRead(idle: Double, otherSeen: Double?) -> Bool {
+        idle >= TelegramBot.awayAfter - 2 * readEvery && (otherSeen ?? .infinity) > 180
     }
 
     /// The latest touch on any Mac but this one.

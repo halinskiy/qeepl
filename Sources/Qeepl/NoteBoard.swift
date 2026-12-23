@@ -168,6 +168,25 @@ struct NoteBoardModel: Equatable {
     }
 }
 
+/// The clock of a board's motion. On a busy Mac a frame comes late: the
+/// motion takes longer then, it does not jump over what it had to show.
+final class MotionClock {
+    private static let longestFrame = 1.0 / 30
+    private let duration: Double
+    private var last = CACurrentMediaTime()
+    private var gone = 0.0
+
+    init(_ duration: Double) { self.duration = duration }
+
+    /// How far the motion is now, 0 to 1.
+    func tick() -> Double {
+        let now = CACurrentMediaTime()
+        gone += min(now - last, Self.longestFrame)
+        last = now
+        return min(1, gone / duration)
+    }
+}
+
 /// The note as a board: tabs (Tasks, For the agent, Later, Done; the title
 /// is only in the window's header),
 /// about seven glass rows, a task opens in place with its thread, a poll as
@@ -180,18 +199,19 @@ final class NoteBoardView: NSView {
     private(set) var model = NoteBoardModel()
     var tab: Tab = .tasks { didSet { if tab != oldValue { switchTab(from: oldValue) } } }
     private(set) var openKey: String?
-    private(set) var showAll = false
     /// Words typed in a task's reply line, kept while the board is rebuilt.
     private var drafts: [String: String] = [:]
+    /// The open task's reply line: the same view in every card built for it,
+    /// so the caret, the selection and ⌘Z stay.
+    private var reply: BoardReplyField?
     /// Long messages the person opened with More.
     private var unclamped: Set<String> = []
     /// Tasks whose earlier messages the person opened.
     private var history: Set<String> = []
 
     private let header = BoardHeader()
-    private let scroll = NSScrollView()
+    let scroll = NSScrollView()
     private let doc = BoardFlipped()
-    private var collapse: BoardButton?
     private var meterTimer: Timer?
 
     override var isFlipped: Bool { true }
@@ -233,29 +253,12 @@ final class NoteBoardView: NSView {
 
     private var paper: NSColor { pane.map { Theme.noteColor($0.colorId).background } ?? Palette.gray(0.11) }
 
-    /// The board's glass: the note's paper with a soft light of the theme's
-    /// primary from the top left and of its secondary from the bottom right,
-    /// as in the design the board came from ("Итог"). Drawn, not a gradient
-    /// layer: a radial CAGradientLayer shows on screen as a hard ellipse.
+    /// The note's paper, plain: the soft lights in its corners (0.4.410)
+    /// read as stains under the cards.
     override func draw(_ dirtyRect: NSRect) {
         if layer?.backgroundColor != paper.cgColor { layer?.backgroundColor = paper.cgColor }
         paper.setFill()
         bounds.fill()
-        guard let cg = NSGraphicsContext.current?.cgContext else { return }
-        let look = self.look
-        let strength: CGFloat = look.dark ? 0.10 : 0.08
-        func glow(_ color: NSColor, at center: NSPoint, rx: CGFloat, ry: CGFloat) {
-            guard rx > 0, ry > 0, let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
-                colors: [color.withAlphaComponent(strength).cgColor, color.withAlphaComponent(0).cgColor] as CFArray,
-                locations: [0, 0.6]) else { return }
-            cg.saveGState()
-            cg.translateBy(x: center.x, y: center.y)
-            cg.scaleBy(x: rx, y: ry)
-            cg.drawRadialGradient(gradient, startCenter: .zero, startRadius: 0, endCenter: .zero, endRadius: 1, options: [])
-            cg.restoreGState()
-        }
-        glow(look.primary, at: NSPoint(x: 0, y: 0), rx: bounds.width * 1.2, ry: bounds.height * 0.6)
-        glow(look.secondary, at: NSPoint(x: bounds.width, y: bounds.height), rx: bounds.width, ry: bounds.height * 0.5)
     }
 
     /// Where a task's estimate comes from; the note's journal unless a test says.
@@ -266,6 +269,13 @@ final class NoteBoardView: NSView {
         let next = NoteBoardModel.make(text: text) { [weak self] key in
             self?.estimateFor.map { $0(key) } ?? self?.pane?.taskEstimate(key)
         }
+        // The person is picking words in a message: the board stays as it is
+        // until they let go, then shows what came meanwhile.
+        if textHeld {
+            waitingText = text
+            return
+        }
+        waitingText = nil
         guard next != model else { return }
         model = next
         if let key = openKey, !(model.live + model.later + model.done + model.sections.flatMap(\.rows)).contains(where: { $0.key == key }) { openKey = nil }
@@ -276,11 +286,58 @@ final class NoteBoardView: NSView {
             morphOpenCard { rebuild() }
             return
         }
+        if closingTask != nil || glideNext { return toggle(to: openKey, leaving: closingTask) }
         rebuild()
+    }
+
+    private var waitingText: String?
+    private var textHeld: Bool { reply?.isHeld == true || texts().contains(where: \.isHeld) }
+
+    /// A message let go of its words: what the agent wrote meanwhile comes in.
+    func textLetGo() {
+        if let text = waitingText, !textHeld { update(text: text) }
+    }
+
+    /// Every message's text on the board, from the top.
+    private func texts() -> [BoardTextView] {
+        func walk(_ v: NSView) -> [BoardTextView] { (v as? BoardTextView).map { [$0] } ?? v.subviews.flatMap(walk) }
+        return walk(doc)
+    }
+
+    /// One selection at a time: the words ⌘C copies are the only ones lit.
+    func dropSelections(except text: BoardTextView?) {
+        for t in texts() where t !== text && t.selectedRange().length > 0 { t.setSelectedRange(NSRange(location: 0, length: 0)) }
     }
 
     /// The task the person just answered in: its next rebuild moves.
     private var morphNext: (key: String, until: Date)?
+    /// The task the person is closing right now: its card fades where it stands.
+    private var closingTask: String?
+    /// The next change of the text moves the cards into place (a closed task coming back).
+    var glideNext = false
+
+    /// The cross of a task: the task goes with its conversation. ⌘Z or Undo
+    /// in the toast brings it back, and the note's history has it. A failed
+    /// task is closed, any other deleted: the words say which.
+    private func close(_ key: String, failed: Bool) {
+        guard let pane else { return }
+        pane.enclosingCanvasWindow?.pressedInside()
+        closingTask = key
+        defer { closingTask = nil }
+        guard pane.closeTaskForPerson(key, archived: tab == .done) else {
+            Toast.shared.show(failed ? L("Couldn't close the task") : L("Couldn't delete the task"), kind: .error, duration: 4)
+            return
+        }
+        keepDraft(nil, of: key)
+        if !isHidden { window?.makeFirstResponder(self) }
+        Toast.shared.show(failed ? L("Task closed") : L("Task deleted"), kind: .info, duration: 5,
+                          button: ToastButton(title: L("Undo")) { [weak pane] in
+                              // The toast with the button leaves first.
+                              if let pane, !pane.undoCloseTask() {
+                                  DispatchQueue.main.async { Toast.shared.show(L("Couldn't bring the task back"), kind: .error, duration: 4) }
+                              }
+                          })
+    }
 
     /// Opens a task in place, as a click on its row does.
     func open(task key: String?) {
@@ -292,11 +349,13 @@ final class NoteBoardView: NSView {
     /// A task is opening or closing: the window's picture must not freeze it.
     var isMoving: Bool { motion != nil }
     static let toggleDuration: TimeInterval = 0.24
+    /// How long an answered poll's choice shows before its task folds.
+    static let foldAfterAnswer: TimeInterval = 0.6
 
     /// Opens or closes a task with a motion: the card grows to its thread
     /// or shrinks to its row, and the cards under it move along, frame by
     /// frame, so its edge is drawn anew at every step and not stretched.
-    func toggle(to key: String?) {
+    func toggle(to key: String?, leaving: String? = nil) {
         motion?.invalidate()
         motion = nil
         func spots() -> [String: NSRect] {
@@ -316,9 +375,32 @@ final class NoteBoardView: NSView {
         // The card that closes keeps its thread while it shrinks: the new
         // closed card waits under it until the motion ends.
         let closing = openKey.flatMap { open in doc.subviews.first { ($0 as? BoardCard)?.key == open && open != key } }
+        let opening = key != openKey ? key : nil
+        let scrolled = scroll.contentView.bounds.origin.y
         openKey = key
         rebuild()
-        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        // Where the board comes to rest: the row the person clicked stays
+        // where it was. A task longer than the room under it moves up with
+        // its own opening, never past its title; a jump down to its reply
+        // line hid the question it was opened for.
+        let finalHeight = doc.frame.height
+        func rest() -> CGFloat {
+            func spot(_ k: String) -> NSRect? { doc.subviews.first { ($0 as? BoardCard)?.key == k && $0 !== closing }?.frame }
+            var y = scrolled
+            if let opening, let old = before[opening], let now = spot(opening) {
+                y = now.minY - (old.minY - scrolled)
+                y = max(y, min(now.minY - 8, now.maxY + 12 - bounds.height))
+            } else if let k = (closing as? BoardCard)?.key, let old = before[k], let now = spot(k) {
+                y = now.minY - max(8, old.minY - scrolled)
+            }
+            return max(0, min(y, finalHeight - scroll.contentSize.height))
+        }
+        let target = rest()
+        func roll(to y: CGFloat) {
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: y))
+            scroll.reflectScrolledClipView(scroll.contentView)
+        }
+        guard window != nil, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return roll(to: target) }
         var stand: NSView?
         if let closing, let old = before[(closing as! BoardCard).key],
            let fresh = doc.subviews.first(where: { ($0 as? BoardCard)?.key == (closing as! BoardCard).key }) {
@@ -352,12 +434,14 @@ final class NoteBoardView: NSView {
         }
         let lastLiveY = doc.subviews.filter { $0 is BoardCard && $0 !== closing }.map(\.frame.maxY).max() ?? 0
         for (id, v) in oldViews where v is BoardCard && v !== closing && !now.contains(id) {
-            guard let from = before[id], from.minY >= lastLiveY - 1 else { continue }
+            guard let from = before[id], id == leaving || from.minY >= lastLiveY - 1 else { continue }
             doc.addSubview(v, positioned: .below, relativeTo: header)
             v.frame = from
-            fades.append((v, from, from.offsetBy(dx: 0, dy: -edge), false))
+            fades.append((v, from, id == leaving ? from : from.offsetBy(dx: 0, dy: -edge), false))
         }
         func land() {
+            doc.setFrameSize(NSSize(width: doc.frame.width, height: finalHeight))
+            roll(to: target)
             closing?.removeFromSuperview()
             stand?.isHidden = false
             for f in fades {
@@ -367,9 +451,12 @@ final class NoteBoardView: NSView {
         guard !moves.isEmpty || !fades.isEmpty else { land(); return }
         for m in moves { m.view.frame = m.from }
         for f in fades { f.view.frame = f.from; f.view.alphaValue = f.appear ? 0 : 1 }
-        let start = CACurrentMediaTime()
+        // Tall enough for both ends of the way, or the scroll is cut short at its start.
+        doc.setFrameSize(NSSize(width: doc.frame.width, height: max(finalHeight, scrolled + scroll.contentSize.height)))
+        roll(to: scrolled)
+        let clock = MotionClock(Self.toggleDuration)
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            let p = min(1, (CACurrentMediaTime() - start) / Self.toggleDuration)
+            let p = clock.tick()
             let e = p < 0.5 ? 2 * p * p : 1 - pow(-2 * p + 2, 2) / 2
             for m in moves {
                 m.view.frame = NSRect(x: m.to.minX, y: m.from.minY + (m.to.minY - m.from.minY) * e,
@@ -379,6 +466,7 @@ final class NoteBoardView: NSView {
                 f.view.setFrameOrigin(NSPoint(x: f.to.minX, y: f.from.minY + (f.to.minY - f.from.minY) * e))
                 f.view.alphaValue = f.appear ? e : 1 - e
             }
+            roll(to: scrolled + (target - scrolled) * e)
             self?.pane?.noteVisualChanged()
             if p >= 1 {
                 t.invalidate()
@@ -434,9 +522,9 @@ final class NoteBoardView: NSView {
         doc.addSubview(morph, positioned: .above, relativeTo: card)
         card.alphaValue = 0
         for m in moves { m.view.setFrameOrigin(m.from.origin) }
-        let start = CACurrentMediaTime()
+        let clock = MotionClock(Self.toggleDuration)
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            let p = min(1, (CACurrentMediaTime() - start) / Self.toggleDuration)
+            let p = clock.tick()
             let e = CGFloat(p < 0.5 ? 2 * p * p : 1 - pow(-2 * p + 2, 2) / 2)
             morph.progress = e
             morph.setFrameSize(NSSize(width: morph.frame.width, height: morph.height))
@@ -507,10 +595,10 @@ final class NoteBoardView: NSView {
             header.slide(from: before, progress: e)
         }
         frame(0)
-        let start = CACurrentMediaTime()
+        let clock = MotionClock(Self.tabDuration)
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
-            let p = min(1, (CACurrentMediaTime() - start) / Self.tabDuration)
+            let p = clock.tick()
             frame(CGFloat(1 - pow(1 - p, 3)))
             self.pane?.noteVisualChanged()
             if p >= 1 {
@@ -531,103 +619,7 @@ final class NoteBoardView: NSView {
 
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
-        // A taller or shorter window holds more or fewer tasks above the button.
-        let refit = tab == .tasks && oldSize.height != bounds.height && fitting(cardHeights) != fitCount
-        if oldSize.width != bounds.width || (showsEmpty && oldSize.height != bounds.height) || refit { rebuild() } else { rebuildLayout() }
-    }
-
-    /// The tasks' cards as built last, and how many of them the window held.
-    private var cardHeights: [CGFloat] = []
-    private var fitCount = 0
-    private static let cardGap: CGFloat = 8
-    /// The floating button and the room under and above it.
-    private static let buttonRoom: CGFloat = 56 + 20 + 12
-
-    /// How many cards stand above the bottom button; all of them when they
-    /// fit without one.
-    private func fitting(_ heights: [CGFloat]) -> Int {
-        let total = heights.reduce(0) { $0 + $1 + Self.cardGap }
-        let room = bounds.height - Self.headerHeight
-        if total <= room - 16 { return heights.count }
-        var used: CGFloat = 0
-        var n = 0
-        for h in heights {
-            guard used + h + Self.cardGap <= room - Self.buttonRoom else { break }
-            used += h + Self.cardGap
-            n += 1
-        }
-        // The open task stays in sight whatever the height.
-        if let open = openKey, let i = model.live.firstIndex(where: { $0.key == open }) { n = max(n, i + 1) }
-        return max(1, n)
-    }
-
-    /// Show more and Collapse (0.4.419): the cards below come in from under
-    /// the last one and rise into place one after another; going back, they
-    /// sink and fade as the board scrolls home, and the button's words cross.
-    private func showEverything(_ on: Bool) {
-        let animated = window != nil && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        motion?.invalidate()
-        motion = nil
-        if on {
-            let before = Set(doc.subviews.compactMap { ($0 as? BoardCard)?.key })
-            showAll = true
-            rebuild()
-            guard animated else { return }
-            let fresh = doc.subviews.compactMap { $0 as? BoardCard }.filter { !before.contains($0.key) }
-            let ends = fresh.map(\.frame.origin)
-            for v in fresh { v.alphaValue = 0 }
-            run(duration: 0.34) { p in
-                for (i, v) in fresh.enumerated() {
-                    let local = min(1, max(0, (p * 0.34 - Double(i) * 0.035) / 0.24))
-                    let e = CGFloat(1 - pow(1 - local, 3))
-                    v.alphaValue = e
-                    v.setFrameOrigin(NSPoint(x: ends[i].x, y: ends[i].y + 18 * (1 - e)))
-                }
-            } done: {
-                for (i, v) in fresh.enumerated() { v.alphaValue = 1; v.setFrameOrigin(ends[i]) }
-            }
-        } else {
-            let leaving = doc.subviews.compactMap { $0 as? BoardCard }.dropFirst(fitCount)
-            let starts = leaving.map(\.frame.origin)
-            let from = scroll.contentView.bounds.origin.y
-            guard animated, !leaving.isEmpty || from > 0 else {
-                showAll = false
-                rebuild()
-                scroll.contentView.scroll(to: .zero)
-                return
-            }
-            collapse?.crossfade(to: L("Show %d more", max(0, model.live.count - fitCount)))
-            run(duration: 0.28) { p in
-                let e = CGFloat(p < 0.5 ? 2 * p * p : 1 - pow(-2 * p + 2, 2) / 2)
-                for (v, o) in zip(leaving, starts) {
-                    v.alphaValue = 1 - e
-                    v.setFrameOrigin(NSPoint(x: o.x, y: o.y + 18 * e))
-                }
-                self.scroll.contentView.scroll(to: NSPoint(x: 0, y: from * (1 - e)))
-                self.scroll.reflectScrolledClipView(self.scroll.contentView)
-            } done: {
-                self.showAll = false
-                self.rebuild()
-                self.scroll.contentView.scroll(to: .zero)
-            }
-        }
-    }
-
-    /// A motion of the board, frame by frame on the board's own clock.
-    private func run(duration: Double, _ step: @escaping (Double) -> Void, done: @escaping () -> Void) {
-        let start = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] t in
-            let p = min(1, (CACurrentMediaTime() - start) / duration)
-            step(p)
-            self?.pane?.noteVisualChanged()
-            if p >= 1 {
-                t.invalidate()
-                self?.motion = nil
-                done()
-            }
-        }
-        RunLoop.main.add(timer, forMode: .common)
-        motion = timer
+        if oldSize.width != bounds.width || (showsEmpty && oldSize.height != bounds.height) { rebuild() } else { rebuildLayout() }
     }
 
     /// The tab shows its empty words, centred in the height of the note.
@@ -639,9 +631,23 @@ final class NoteBoardView: NSView {
     private static let headerHeight: CGFloat = 8 + 44 + 14
 
     func rebuild() {
-        let keepFocus = (window?.firstResponder as? NSTextView)?.delegate as? BoardReplyField
-        let focusedKey = keepFocus?.taskKey
-        let keptSelection = keepFocus?.currentEditor()?.selectedRange
+        let typing = window.flatMap { $0.firstResponder as? BoardReplyField }.flatMap { $0.isDescendant(of: self) ? $0 : nil }
+        // Words selected in a message stay selected, with the keyboard for ⌘C.
+        let old = texts()
+        let pickedAt = old.firstIndex { $0.selectedRange().length > 0 }
+        let picked = pickedAt.map { i in
+            (words: old[i].string, range: old[i].selectedRange(), same: old[..<i].filter { $0.string == old[i].string }.count,
+             keys: window?.firstResponder === old[i])
+        }
+        defer {
+            if let picked {
+                let same = texts().filter { $0.string == picked.words }
+                if let text = same.indices.contains(picked.same) ? same[picked.same] : same.first {
+                    text.setSelectedRange(picked.range)
+                    if picked.keys { window?.makeFirstResponder(text) }
+                }
+            }
+        }
         motion?.invalidate()
         motion = nil
         header.slide(from: nil, progress: 1)
@@ -649,17 +655,13 @@ final class NoteBoardView: NSView {
         needsDisplay = true
         doc.subviews.forEach { $0.removeFromSuperview() }
         doc.addSubview(header)
-        // The floating button lives on through a rebuild: its words cross over.
-        let keptButton = collapse
-        collapse = nil
-        defer { if keptButton !== collapse { keptButton?.removeFromSuperview() } }
         let look = self.look
         header.configure(tabs: [
             (.tasks, L("Tasks"), model.live.count),
             (.done, L("Done"), model.done.isEmpty ? nil : model.done.count),
             (.later, L("Later"), model.later.isEmpty ? nil : model.later.count),
         ] + model.sections.map { (.section($0.title), $0.title, $0.rows.count) } + [
-            (.agent, L("For the agent"), nil),
+            (.agent, L("Notes"), nil),
         ], current: tab, look: look)
         let width = max(200, bounds.width - Self.side * 2)
         // An empty tab says so in the middle of what is left of the note.
@@ -668,31 +670,12 @@ final class NoteBoardView: NSView {
         var views: [NSView] = []
         switch tab {
         case .tasks:
-            // As many tasks as the window holds; the rest wait behind a
-            // button that stands at the window's bottom, as Collapse does.
-            let cards = model.live.map { card($0, width: width, look: look) }
-            cardHeights = cards.map(\.frame.height)
-            let fit = fitting(cardHeights)
-            fitCount = fit
-            views += showAll ? cards : Array(cards.prefix(fit))
+            // Every task in a row, the board scrolls (Kostya 22.12: Show more
+            // and Collapse went, the button was in the way).
+            views += model.live.map { card($0, width: width, look: look) }
             if model.live.isEmpty { views.append(empty(L("No open tasks"))) }
-            let more = model.live.count - fit
-            if more > 0 {
-                let words = showAll ? L("Collapse") : L("Show %d more", more)
-                let c = keptButton.flatMap { $0.frame.width == width ? $0 : nil }
-                    ?? BoardButton.big(words, width: width, look: look, floating: true) {}
-                c.action = { [weak self] in
-                    guard let self else { return }
-                    self.showEverything(!self.showAll)
-                }
-                if c.caption != words { c.crossfade(to: words) }
-                if c.superview !== self { addSubview(c) }
-                collapse = c
-            } else {
-                showAll = false
-            }
         case .agent:
-            if model.agentNotes.isEmpty { views.append(empty(L("Nothing for the agent yet"))) }
+            if model.agentNotes.isEmpty { views.append(empty(L("No notes yet"))) }
             else { views += agentCards(width: width, look: look) }
         case .later:
             for r in model.later { views.append(card(r, width: width, look: look)) }
@@ -710,41 +693,112 @@ final class NoteBoardView: NSView {
         for v in views {
             v.setFrameOrigin(NSPoint(x: Self.side, y: y))
             doc.addSubview(v)
-            // "Show N more" brings its own room above it; cards keep the gap.
-            y += v.frame.height + (v is BoardButton && !(v is BoardAgentCard) ? 0 : 8)
+            y += v.frame.height + 8
         }
-        doc.contentHeight = y + (collapse != nil ? 56 + 32 : 24)
+        doc.contentHeight = y + 24
         rebuildLayout()
-        if let focusedKey, let field = findReply(focusedKey) { focus(field, selection: keptSelection) }
+        if let typing { window?.makeFirstResponder(typing.isDescendant(of: doc) ? typing : self) }
         updateMeterTimer()
         pane?.noteVisualChanged()
     }
 
-    /// Gives the reply line the keyboard without touching what is typed in
-    /// it. A text field taking the keyboard selects all its text, and the
-    /// next key replaced a whole answer when the board was rebuilt under the
-    /// person's hands (10.12). The caret goes back where it was, else to the
-    /// end, and the line comes up above the floating button.
-    func focus(_ field: BoardReplyField, selection: NSRange? = nil) {
-        guard window?.makeFirstResponder(field) == true, let editor = field.currentEditor() else { return }
-        let length = (field.stringValue as NSString).length
-        var range = selection ?? NSRange(location: length, length: 0)
-        range.location = min(range.location, length)
-        range.length = min(range.length, length - range.location)
-        editor.selectedRange = range
-        revealAboveButton(field)
+    /// Gives the reply line the keyboard, the caret where it was, and brings
+    /// the line up above the floating button.
+    func focus(_ field: BoardReplyField) {
+        guard window?.makeFirstResponder(field) == true else { return }
+        revealCaret(of: field)
     }
 
-    /// Scrolls the board so a view stands clear of the floating button.
-    func revealAboveButton(_ v: NSView) {
-        guard let c = collapse, v.isDescendant(of: doc) else { return }
-        let inSelf = convert(v.bounds, from: v)
-        let over = inSelf.maxY + 12 - c.frame.minY
-        guard over > 0 else { return }
+    /// The task was opened by a click: the keyboard is in its reply line,
+    /// the board stays where the opening leaves it. The first key brings the
+    /// line into sight.
+    private func focusOpened(_ field: BoardReplyField) { window?.makeFirstResponder(field) }
+
+    /// Who takes the keyboard when the note becomes the active window: the
+    /// open task's reply line, else the board itself. Never the note's text
+    /// under the board: it is out of sight, and what was typed went into it.
+    var keyTarget: NSView {
+        guard let reply, reply.isDescendant(of: doc) else { return self }
+        return reply
+    }
+
+    /// Words typed with the board itself in focus belong to the open task.
+    override func keyDown(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection([.command, .control])
+        guard mods.isEmpty, keyTarget !== self, let first = event.characters?.unicodeScalars.first,
+              first.value >= 0x20, first.value != 0x7F, !(0xF700...0xF8FF).contains(first.value),
+              window?.makeFirstResponder(keyTarget) == true else { return super.keyDown(with: event) }
+        keyTarget.keyDown(with: event)
+    }
+
+    /// Scrolls the board so the caret's line stands in sight and clear of
+    /// the floating button; the whole reply strip when it fits.
+    func revealCaret(of field: BoardReplyField) {
+        guard field.isDescendant(of: doc) else { return }
         let clip = scroll.contentView
+        let floor = bounds.height
+        let line = convert(field.caretLine.insetBy(dx: 0, dy: -BoardReplyField.room), from: field)
+        let strip = convert(field.bounds, from: field)
+        let wanted = strip.height <= floor - 24 ? strip : line
+        var dy: CGFloat = 0
+        if wanted.maxY + 12 > floor { dy = wanted.maxY + 12 - floor } else if wanted.minY < 0 { dy = wanted.minY }
+        guard dy != 0 else { return }
         let maxY = max(0, doc.frame.height - clip.bounds.height)
-        clip.scroll(to: NSPoint(x: 0, y: min(maxY, clip.bounds.origin.y + over)))
-        scroll.reflectScrolledClipView(clip)
+        let to = NSPoint(x: 0, y: max(0, min(maxY, clip.bounds.origin.y + dy)))
+        // A line or two with the typing; from further away it glides.
+        guard abs(to.y - clip.bounds.origin.y) > 60, !isMoving, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
+            clip.scroll(to: to)
+            scroll.reflectScrolledClipView(clip)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.18
+            context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            clip.animator().setBoundsOrigin(to)
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.scroll.reflectScrolledClipView(self.scroll.contentView)
+            }
+        }
+    }
+
+    private func keepDraft(_ text: String?, of key: String) {
+        drafts[key] = text
+        if let id = pane?.noteID { BoardDrafts.shared.keep(text, note: id, task: key) }
+    }
+
+    private var draftsLoaded = false
+
+    /// Answers left unsent before Qeepl went away: back in their tasks, the
+    /// last one open with its words in sight.
+    func loadDrafts() {
+        guard !draftsLoaded, let id = pane?.noteID else { return }
+        let keys = Set((model.live + model.later + model.sections.flatMap(\.rows)).map(\.key))
+        guard !keys.isEmpty else { return }
+        draftsLoaded = true
+        let kept = BoardDrafts.shared.drafts(note: id)
+        guard !kept.isEmpty else { return }
+        for (key, draft) in kept {
+            if keys.contains(key) { if drafts[key] == nil { drafts[key] = draft.text } }
+            else { BoardDrafts.shared.keep(nil, note: id, task: key) }
+        }
+        let last = kept.filter { d in model.live.contains { $0.key == d.key } }.max { $0.value.at < $1.value.at }?.key
+        if openKey == nil, let last { open(task: last) }
+    }
+
+    /// The open card grew with its reply line: it and the cards under it
+    /// follow at once, as in any text being typed.
+    private func grow(_ card: BoardCard, by delta: CGFloat) {
+        let bottom = card.frame.maxY
+        card.setFrameSize(NSSize(width: card.frame.width, height: card.frame.height + delta))
+        for v in doc.subviews where v !== card && v !== header && v.frame.minY >= bottom - 1 {
+            v.setFrameOrigin(NSPoint(x: v.frame.minX, y: v.frame.minY + delta))
+        }
+        doc.contentHeight += delta
+        rebuildLayout()
+        card.needsDisplay = true
+        pane?.noteVisualChanged()
     }
 
     private func findReply(_ key: String) -> BoardReplyField? {
@@ -760,9 +814,6 @@ final class NoteBoardView: NSView {
         header.frame = NSRect(x: Self.side, y: 0, width: max(0, bounds.width - Self.side * 2), height: Self.headerHeight)
         scroll.frame = bounds
         doc.frame = NSRect(x: 0, y: 0, width: scroll.contentSize.width, height: max(doc.contentHeight, scroll.contentSize.height))
-        if let c = collapse {
-            c.setFrameOrigin(NSPoint(x: Self.side, y: bounds.height - c.frame.height - 20))
-        }
     }
 
     /// The For the agent tab (0.4.419): a card per line with a path or an
@@ -800,10 +851,13 @@ final class NoteBoardView: NSView {
             guard let self else { return }
             self.pane?.enclosingCanvasWindow?.pressedInside()
             self.toggle(to: self.openKey == r.key ? nil : r.key)
-            if self.openKey == r.key, let f = self.findReply(r.key) { self.focus(f) }
+            if self.openKey == r.key, let f = self.findReply(r.key) { self.focusOpened(f) }
         }
+        card.onClose = { [weak self] in self?.close(r.key, failed: r.state == .failed) }
         if open {
-            let thread = BoardThread(row: r, width: width, look: look, draft: drafts[r.key] ?? "",
+            let field = reply.flatMap { $0.taskKey == r.key ? $0 : nil } ?? BoardReplyField(taskKey: r.key, draft: drafts[r.key] ?? "")
+            reply = field
+            let thread = BoardThread(row: r, width: width, look: look, reply: field,
                                      unclamped: unclamped, history: history.contains(r.key))
             thread.onHistory = { [weak self] in
                 guard let self else { return }
@@ -812,21 +866,30 @@ final class NoteBoardView: NSView {
                     self.rebuild()
                 }
             }
-            thread.onDraft = { [weak self] in self?.drafts[r.key] = $0 }
+            thread.onGrow = { [weak self, weak card] delta in if let card { self?.grow(card, by: delta) } }
+            thread.onDraft = { [weak self] in self?.keepDraft($0, of: r.key) }
             thread.onSend = { [weak self] words in
-                guard let self, let pane = self.pane else { return }
+                guard let self, let pane = self.pane else { return false }
                 if let trouble = pane.replyForPerson(task: r.key, text: words) {
                     Toast.shared.show(L("Couldn't send the answer: %@", trouble), kind: .error, duration: 4)
-                    return
+                    return false
                 }
-                self.drafts[r.key] = nil
+                self.keepDraft(nil, of: r.key)
                 self.morphNext = (r.key, Date().addingTimeInterval(2))
+                return true
             }
             thread.onOption = { [weak self] n in
                 guard let self, let pane = self.pane else { return }
                 pane.enclosingCanvasWindow?.pressedInside()
                 self.morphNext = (r.key, Date().addingTimeInterval(2))
-                _ = pane.chooseForPerson(task: r.key, number: n)
+                guard pane.chooseForPerson(task: r.key, number: n) else { return }
+                // Answered, the task folds back to its row a moment later:
+                // the question is done, and an open card with the options
+                // left under the choice hid the tasks below it (17.12).
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.foldAfterAnswer) { [weak self] in
+                    guard let self, self.openKey == r.key, !self.isHidden else { return }
+                    self.toggle(to: nil)
+                }
             }
             thread.onMore = { [weak self] key in
                 guard let self else { return }
@@ -865,7 +928,11 @@ final class NoteBoardView: NSView {
     // MARK: Right click: the note's card
 
     override func rightMouseDown(with event: NSEvent) {
-        if !showCard(for: event, text: nil) { super.rightMouseDown(with: event) }
+        // Words the board draws itself (a task's title, a poll's option, a
+        // card for the agent): the address in them.
+        var v = doc.hitTest(doc.superview?.convert(event.locationInWindow, from: nil) ?? .zero)
+        while let s = v, !(s is BoardWithLink), s !== doc { v = s.superview }
+        if !showCard(for: event, text: nil, link: (v as? BoardWithLink)?.linkToCopy) { super.rightMouseDown(with: event) }
     }
 
     /// The note's card at the pointer, never macOS's menu: Cut, Copy and
@@ -873,11 +940,14 @@ final class NoteBoardView: NSView {
     /// note's own rows. The text under the board is not asked: it is hidden,
     /// and a path in it under the pointer would have offered to open a file.
     @discardableResult
-    func showCard(for event: NSEvent, text: NSTextView?) -> Bool {
-        guard let pane, let w = pane.enclosingCanvasWindow, let controller = w.controller,
-              let note = pane.textView as? NoteTextView else { return false }
+    func showCard(for event: NSEvent, text: NSTextView?, link: URL? = nil) -> Bool {
+        guard let pane, let w = pane.enclosingCanvasWindow, let controller = w.controller else { return false }
+        let note = pane.textView
         let edit = text.map { [NoteTextView.editRows(for: $0)] } ?? []
-        controller.showRowsCard(edit + note.noteRows(window: w), for: event)
+        let under = text?.linkUnder(event.locationInWindow)
+        let links = (under?.url ?? link).map { [LinkCard.rows($0)] } ?? []
+        let card = controller.showRowsCard(links + edit + note.noteRows(window: w), for: event)
+        if let text, let under { LinkCard.light(text, under.range, while: card) }
         return true
     }
 
@@ -904,6 +974,8 @@ struct BoardLook {
     var glassOpen: NSColor { Palette.gray(tone, alpha: dark ? 0.065 : 0.05) }
     var edge: NSColor { Palette.gray(tone, alpha: dark ? 0.07 : 0.08) }
     var edgeHover: NSColor { Palette.gray(tone, alpha: dark ? 0.13 : 0.14) }
+    /// The edge of an outlined button under the pointer: the fill stays.
+    var edgeChosen: NSColor { ink.withAlphaComponent(0.32) }
     var pill: NSColor { Palette.gray(tone, alpha: dark ? 0.08 : 0.07) }
     var pillHover: NSColor { Palette.gray(tone, alpha: dark ? 0.13 : 0.11) }
     /// Rows across a card that open or answer something: More, the earlier
@@ -932,9 +1004,11 @@ struct BoardLook {
     var success: NSColor { Palette.success.on(light: !dark) }
     var error: NSColor { Palette.error.on(light: !dark) }
     var half: NSColor { primary }
+    /// A failed task's circle while the pointer is on its row: white with a black cross, the other way round on light notes.
+    var crossFill: NSColor { Palette.gray(tone) }
+    var crossInk: NSColor { Palette.gray(1 - tone) }
     /// A glyph on a filled accent: dark, it reads on every theme's light fill.
     var onAccent: NSColor { Palette.onAccent }
-    var shadow: NSColor { Palette.shade.withAlphaComponent(dark ? 0.28 : 0.12) }
 }
 
 /// The board's type: words of a message as big as a task's, with the
@@ -1096,10 +1170,19 @@ enum BoardLabel {
 }
 
 /// Anything pressed on the board: hover, press, the hand, one action.
-class BoardButton: NSView {
+class BoardButton: NSView, NSViewToolTipOwner {
     var action: (() -> Void)?
     var paint: ((BoardButton, NSRect) -> Void)?
-    private(set) var hovered = false { didSet { if hovered != oldValue { needsDisplay = true; onHover?(hovered) } } }
+    private(set) var hovered = false {
+        didSet {
+            guard hovered != oldValue else { return }
+            needsDisplay = true
+            watchHover()
+            // A picture of the window made while the pointer was here must not show it later.
+            if !isHiddenOrHasHiddenAncestor { enclosingCanvasWindow?.markPictureStale() }
+            onHover?(hovered)
+        }
+    }
     private(set) var pressed = false { didSet { if pressed != oldValue { needsDisplay = true } } }
     var onHover: ((Bool) -> Void)?
 
@@ -1119,6 +1202,65 @@ class BoardButton: NSView {
     @objc(mouseEntered:) override func mouseEntered(with event: NSEvent) { hovered = true }
     @objc(mouseExited:) override func mouseExited(with event: NSEvent) { hovered = false; pressed = false }
 
+    /// Where the pointer is on the screen; tests put it somewhere.
+    static var pointer: () -> NSPoint = { NSEvent.mouseLocation }
+
+    /// A tracking area misses the way out when the button goes away under a
+    /// still pointer: the camera moves the note, the window turns into its
+    /// picture while the canvas moves, a panel or the screenshot tool comes
+    /// over it (15.12: a cross stayed on a task long after the pointer left).
+    /// So while hovered, the button looks four times a second whether the
+    /// pointer is really on it.
+    private var hoverCheck: Timer?
+
+    private func watchHover() {
+        guard hovered else {
+            hoverCheck?.invalidate()
+            hoverCheck = nil
+            return
+        }
+        guard hoverCheck == nil else { return }
+        let t = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in self?.checkHover() }
+        RunLoop.main.add(t, forMode: .common)
+        hoverCheck = t
+    }
+
+    func checkHover() {
+        guard hovered, !pointerIsOn else { return }
+        hovered = false
+        pressed = false
+    }
+
+    /// The pointer is on the button and nothing stands over it there.
+    var pointerIsOn: Bool {
+        guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { return false }
+        let screen = Self.pointer()
+        let inWindow = window.convertPoint(fromScreen: screen)
+        guard visibleRect.contains(convert(inWindow, from: nil)) else { return false }
+        if NSApp.windows.contains(window),
+           NSWindow.windowNumber(at: screen, belowWindowWithWindowNumber: 0) != window.windowNumber { return false }
+        guard let content = window.contentView else { return false }
+        let hit = content.hitTest(content.superview?.convert(inWindow, from: nil) ?? inWindow)
+        return hit.map { $0 === self || $0.isDescendant(of: self) } ?? false
+    }
+
+    /// A button made under a still pointer (the board rebuilt after a new
+    /// task) lights at once: AppKit says nothing until the pointer moves.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            hovered = false
+            pressed = false
+        } else if !hovered, pointerIsOn {
+            hovered = true
+        }
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        checkHover()
+    }
+
     override func mouseDown(with event: NSEvent) {
         enclosingCanvasWindow?.pressedInside()
         pressed = true
@@ -1132,55 +1274,16 @@ class BoardButton: NSView {
 
     override func draw(_ dirtyRect: NSRect) { paint?(self, bounds) }
 
-    /// "Show N more" and "Collapse": one size, a glass pill across the note.
-    /// The words a floating button shows; set through `crossfade`.
-    var caption = ""
-
-    /// The words go over to new ones with a fade, as the list they stand for opens or closes.
-    func crossfade(to words: String? = nil) {
-        if let words { caption = words }
-        let fade = CATransition()
-        fade.type = .fade
-        fade.duration = 0.22
-        layer?.add(fade, forKey: "words")
-        needsDisplay = true
+    /// Tooltips of parts of the button. AppKit does not keep a tooltip's
+    /// owner alive: a string made on the spot was gone by the time the
+    /// pointer rested there, and Qeepl crashed (14.12). The button owns them
+    /// and keeps the words; its tooltips go with it.
+    private var tips: [NSView.ToolTipTag: String] = [:]
+    func addTip(_ words: String, in rect: NSRect) {
+        tips[addToolTip(rect, owner: self, userData: nil)] = words
     }
-
-    static func big(_ title: String, width: CGFloat, look: BoardLook, floating: Bool = false, action: @escaping () -> Void) -> BoardButton {
-        let b = BoardButton(frame: NSRect(x: 0, y: 0, width: width, height: 56 + (floating ? 0 : 10)))
-        b.wantsLayer = true
-        b.caption = title
-        b.action = action
-        b.paint = { b, rect in
-            let r = NSRect(x: 0, y: floating ? 0 : 10, width: rect.width, height: 56).insetBy(dx: 0.5, dy: 0.5)
-            let path = NSBezierPath(roundedRect: r, xRadius: 28, yRadius: 28)
-            let fill: NSColor = floating
-                ? Palette.mix(look.ink, over: Palette.gray(look.dark ? 0.2 : 0.95), b.hovered ? 0.12 : 0.06).withAlphaComponent(0.92)
-                : (b.hovered ? look.pillHover : look.pill)
-            fill.setFill()
-            path.fill()
-            (b.hovered ? look.edgeHover : look.edge).setStroke()
-            path.lineWidth = 1
-            path.stroke()
-            // The words of every button of the board: the rows' font.
-            let s = NSAttributedString(string: b.caption, attributes: [.font: BoardRowButton.font,
-                                                                      .foregroundColor: b.hovered ? look.ink : look.body])
-            let size = s.size()
-            let scale: CGFloat = b.pressed ? 0.985 : 1
-            s.draw(at: NSPoint(x: r.midX - size.width * scale / 2, y: r.midY - size.height / 2))
-        }
-        if floating {
-            b.wantsLayer = true
-            b.shadow = {
-                let s = NSShadow()
-                s.shadowColor = look.shadow
-                s.shadowBlurRadius = 16
-                s.shadowOffset = NSSize(width: 0, height: -6)
-                return s
-            }()
-        }
-        return b
-    }
+    @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
+                    userData data: UnsafeMutableRawPointer?) -> String { tips[tag] ?? "" }
 }
 
 /// The title and the tabs under it. The tabs are words, not plates, so they
@@ -1303,8 +1406,11 @@ final class BoardUnderline: NSView {
 }
 
 /// One task: a glass card with its row, and its thread under it once open.
-final class BoardCard: NSView {
+final class BoardCard: NSView, BoardWithLink {
+    var linkToCopy: URL? { LinkCard.first(in: row.key) }
     var onToggle: (() -> Void)?
+    /// The cross the task's circle turns into was clicked.
+    var onClose: (() -> Void)?
     private let row: NoteBoardModel.Row
     private let look: BoardLook
     private let open: Bool
@@ -1339,14 +1445,41 @@ final class BoardCard: NSView {
         line.paint = { [weak self] b, rect in self?.paintRow(rect, pressed: b.pressed) }
         addSubview(line)
         circle.frame = NSRect(x: 16, y: (Self.rowHeight - 24) / 2, width: 24, height: 24)
-        line.addSubview(circle)
-        line.addToolTip(circle.frame.insetBy(dx: -6, dy: -6), owner: Self.stateWords(row) as NSString, userData: nil)
+        // Every task has two ways on: open it by its row, or close it by the
+        // cross its circle turns into while the pointer is on the row.
+        let cross = BoardCross(circle: circle, look: look)
+        cross.action = { [weak self] in self?.onClose?() }
+        line.addSubview(cross)
+        line.onHover = { [weak self, weak cross] on in
+            self?.hovered = on
+            cross?.rowHovered = on
+        }
+        line.addTip(row.state == .failed && !flat ? L("Not done. Click to close the task")
+                        : L("%@. Click to delete the task", Self.stateWords(row)),
+                    in: circle.frame.insetBy(dx: -6, dy: -6))
         if Self.showsDots(row) {
             let right = width - 14 - (row.estimate == nil ? 0 : 72 + 8)
             let w = Self.dotsWidth(row, look: look)
             let r = NSRect(x: right - w, y: (Self.rowHeight - 28) / 2, width: w, height: 28)
-            line.addToolTip(r.insetBy(dx: -4, dy: -4), owner: Self.dotsWords(row) as NSString, userData: nil)
+            line.addTip(Self.dotsWords(row), in: r.insetBy(dx: -4, dy: -4))
         }
+        // A name cut with "…" is whole in a tooltip; opening the task does
+        // not give it more room.
+        let words = titleRect(width: width)
+        if titleWidth > words.width { line.addTip(row.key, in: words) }
+    }
+
+    private static let titleFont = NSFont.systemFont(ofSize: 17)
+    private var titleWidth: CGFloat { ceil(NSAttributedString(string: row.key, attributes: [.font: Self.titleFont]).size().width) }
+
+    /// The room for the task's name: from the circle (and the day, on Done)
+    /// to the pills.
+    private func titleRect(width: CGFloat) -> NSRect {
+        var right = width - 14
+        if row.estimate != nil { right -= 72 + 8 }
+        if Self.showsDots(row) { right -= Self.dotsWidth(row, look: look) + 8 }
+        let left = 16 + 24 + 12 + (flat ? Self.dateColumn + 14 : 0)
+        return NSRect(x: left, y: 0, width: max(0, right - left), height: Self.rowHeight)
     }
 
     static let dateFont = NSFont.monospacedDigitSystemFont(ofSize: 15, weight: .regular)
@@ -1446,7 +1579,8 @@ final class BoardCard: NSView {
             look.track.setFill()
             NSBezierPath(roundedRect: bar, xRadius: 5, yRadius: 5).fill()
             let done = NSRect(x: bar.minX, y: bar.minY, width: max(bar.height, bar.width * CGFloat(e.fraction())), height: bar.height)
-            (e.isOver() ? look.action : look.secondary).setFill()
+            // One colour, late or not: pink among green rows read as a fault.
+            look.secondary.setFill()
             NSBezierPath(roundedRect: done, xRadius: 5, yRadius: 5).fill()
         }
         // The thread as dots: one per message, the last three; the rest a number.
@@ -1473,21 +1607,50 @@ final class BoardCard: NSView {
         }
         // The task's words, cut to the room left. On the Done tab the day and
         // time it was finished stand before them in a column of their own.
-        var left: CGFloat = 16 + 24 + 12
-        if flat {
-            if let doneAt {
-                let when = NSAttributedString(string: Self.doneWords(doneAt), attributes: [.font: Self.dateFont, .foregroundColor: look.ink])
-                when.draw(at: NSPoint(x: left, y: (rect.height - when.size().height) / 2))
-            }
-            left += Self.dateColumn + 14
+        if flat, let doneAt {
+            let when = NSAttributedString(string: Self.doneWords(doneAt), attributes: [.font: Self.dateFont, .foregroundColor: look.ink])
+            when.draw(at: NSPoint(x: 16 + 24 + 12, y: (rect.height - when.size().height) / 2))
         }
+        let room = titleRect(width: rect.width)
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         let ink = row.state == .done || row.state == .later ? look.dim : look.ink
-        let s = NSAttributedString(string: row.key, attributes: [.font: NSFont.systemFont(ofSize: 17), .foregroundColor: ink, .paragraphStyle: style])
+        let s = NSAttributedString(string: row.key, attributes: [.font: Self.titleFont, .foregroundColor: ink, .paragraphStyle: style])
         let h = s.size().height
-        s.draw(with: NSRect(x: left, y: (rect.height - h) / 2, width: max(0, right - left), height: h),
+        s.draw(with: NSRect(x: room.minX, y: (rect.height - h) / 2, width: room.width, height: h),
                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
+}
+
+/// The circle of a task. With the pointer anywhere on the task's row it
+/// turns white with a black cross: the task can be closed here. The pointer
+/// on the circle itself dims it a little, the part that takes the click;
+/// anywhere else on the row opens the task.
+final class BoardCross: BoardButton {
+    /// The pointer is on the task's row.
+    var rowHovered = false { didSet { if rowHovered != oldValue { turn() } } }
+    private let circle: BoardCircle
+
+    init(circle: BoardCircle, look: BoardLook) {
+        self.circle = circle
+        super.init(frame: circle.frame.insetBy(dx: -6, dy: -6))
+        circle.setFrameOrigin(NSPoint(x: 6, y: 6))
+        addSubview(circle)
+        onHover = { [weak self] _ in self?.turn() }
+        paint = { [weak self] b, rect in
+            guard b.hovered || self?.rowHovered == true else { return }
+            let r = rect.insetBy(dx: 6, dy: 6)
+            look.crossFill.withAlphaComponent(b.pressed ? 0.62 : b.hovered ? 0.78 : 1).setFill()
+            NSBezierPath(ovalIn: r).fill()
+            Lucide.draw("x", in: NSRect(x: r.midX - 7.5, y: r.midY - 7.5, width: 15, height: 15), lineWidth: 3, color: look.crossInk)
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    private func turn() {
+        circle.isHidden = hovered || rowHovered
+        needsDisplay = true
     }
 }
 
@@ -1537,7 +1700,7 @@ final class BoardCircle: NSView {
         let ring = NSBezierPath(ovalIn: r)
         ring.lineWidth = 2
         func glyph(_ name: String, _ color: NSColor) {
-            Lucide.image(name, size: 15, lineWidth: 3, color: color)?.draw(in: NSRect(x: bounds.midX - 7.5, y: bounds.midY - 7.5, width: 15, height: 15))
+            Lucide.draw(name, in: NSRect(x: bounds.midX - 7.5, y: bounds.midY - 7.5, width: 15, height: 15), lineWidth: 3, color: color)
         }
         switch state {
         case .done:
@@ -1571,18 +1734,22 @@ final class BoardCircle: NSView {
 /// named, and the reply line under a thin rule.
 final class BoardThread: NSView {
     var onDraft: ((String) -> Void)?
-    var onSend: ((String) -> Void)?
+    /// False when the answer could not be written: its words come back.
+    var onSend: ((String) -> Bool)?
+    /// The reply line grew or shrank by so much: the card and what stands under it follow.
+    var onGrow: ((CGFloat) -> Void)?
     var onOption: ((Int) -> Void)?
     var onMore: ((String) -> Void)?
     var onHistory: (() -> Void)?
     /// The More or Less under each long message, by its key: where the card
     /// splits when that message opens or closes.
     private(set) var moreButtons: [String: NSView] = [:]
-    private let reply: BoardReplyField
+    let reply: BoardReplyField
     private let send: BoardButton
     private let look: BoardLook
     private var prompt = NSTextField(labelWithString: "")
     private var hasWords = false { didSet { if hasWords != oldValue { send.needsDisplay = true } } }
+    /// The reply strip with one line in it.
     static let replyHeight: CGFloat = 64
     static let pad: CGFloat = 16
     static let gap: CGFloat = 12
@@ -1592,8 +1759,7 @@ final class BoardThread: NSView {
         didSet {
             guard replyHovered != oldValue else { return }
             prompt.textColor = replyHovered ? look.ink : look.dim
-            reply.placeholderAttributedString = NSAttributedString(string: L("Reply"), attributes: [
-                .font: NSFont.systemFont(ofSize: 17), .foregroundColor: replyHovered ? look.dim : look.faint])
+            reply.hovered = replyHovered
             needsDisplay = true
         }
     }
@@ -1601,7 +1767,7 @@ final class BoardThread: NSView {
 
     override var isFlipped: Bool { true }
 
-    init(row: NoteBoardModel.Row, width: CGFloat, look: BoardLook, draft: String, unclamped: Set<String>, history: Bool) {
+    init(row: NoteBoardModel.Row, width: CGFloat, look: BoardLook, reply: BoardReplyField, unclamped: Set<String>, history: Bool) {
         // The person's answer to the poll is the checked option, not a message of its own;
         // words of their own instead of an option are one more option, checked.
         var row = row
@@ -1614,7 +1780,7 @@ final class BoardThread: NSView {
             own = row.messages.remove(at: row.pollAfter + 1).text
         }
         self.look = look
-        reply = BoardReplyField(taskKey: row.key)
+        self.reply = reply
         send = BoardButton(frame: NSRect(x: 0, y: 0, width: 40, height: 40))
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 0))
         let inner = width - 2 * Self.pad
@@ -1670,24 +1836,17 @@ final class BoardThread: NSView {
         prompt.sizeToFit()
         prompt.frame.origin = NSPoint(x: Self.pad + 2, y: mid - prompt.frame.height / 2)
         addSubview(prompt)
-        reply.font = .systemFont(ofSize: 17)
-        reply.textColor = look.ink
-        reply.placeholderAttributedString = NSAttributedString(string: L("Reply"), attributes: [
-            .font: NSFont.systemFont(ofSize: 17), .foregroundColor: look.faint])
-        reply.stringValue = draft
-        hasWords = !draft.trimmingCharacters(in: .whitespaces).isEmpty
-        let fieldHeight = ceil(reply.intrinsicContentSize.height)
-        let fieldX = prompt.frame.maxX + 10
-        reply.frame = NSRect(x: fieldX, y: mid - fieldHeight / 2, width: width - Self.pad - 40 - 12 - fieldX, height: fieldHeight)
+        reply.wear(look)
+        hasWords = !reply.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         reply.onChange = { [weak self] s in
             self?.onDraft?(s)
-            self?.hasWords = !s.trimmingCharacters(in: .whitespaces).isEmpty
+            self?.hasWords = !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
         reply.onSend = { [weak self] in self?.sendNow() }
+        reply.onHeight = { [weak self] in self?.fitReply() }
         addSubview(reply)
         // Send is always there: a quiet circle while the line is empty,
         // filled with the theme's primary once there is something to send.
-        send.frame.origin = NSPoint(x: width - Self.pad - 40, y: mid - 20)
         send.toolTip = L("Send")
         send.action = { [weak self] in self?.sendNow() }
         send.paint = { [weak self] b, rect in
@@ -1705,13 +1864,34 @@ final class BoardThread: NSView {
                 path.stroke()
             }
             let tint = ready ? look.onAccent : b.hovered ? look.ink : look.dim
-            Lucide.image("arrow-up", size: 18, lineWidth: 2.2, color: tint)?
-                .draw(in: NSRect(x: rect.midX - 9, y: rect.midY - 9 - (b.hovered && !b.pressed ? 1 : 0), width: 18, height: 18))
+            Lucide.draw("arrow-up", in: NSRect(x: rect.midX - 9, y: rect.midY - 9 - (b.hovered && !b.pressed ? 1 : 0), width: 18, height: 18), lineWidth: 2.2, color: tint)
         }
         addSubview(send)
-        y = top + Self.replyHeight
-        setFrameSize(NSSize(width: width, height: y))
         ruleY = top
+        let strip = placeReply(width: width)
+        setFrameSize(NSSize(width: width, height: top + strip))
+    }
+
+    /// The reply view fills its strip between ❯ and Send, so a click
+    /// anywhere in it lands in the words. ❯ stays with the first line, Send
+    /// with the last one.
+    private func placeReply(width: CGFloat) -> CGFloat {
+        let x = prompt.frame.maxX + 10
+        let w = width - Self.pad - 40 - 12 - x
+        let strip = max(Self.replyHeight, reply.height(for: w))
+        reply.frame = NSRect(x: x, y: ruleY, width: w, height: strip)
+        send.setFrameOrigin(NSPoint(x: width - Self.pad - 40, y: ruleY + strip - Self.replyHeight / 2 - 20))
+        return strip
+    }
+
+    private func fitReply() {
+        let old = frame.height
+        let strip = placeReply(width: frame.width)
+        guard ruleY + strip != old else { return }
+        setFrameSize(NSSize(width: frame.width, height: ruleY + strip))
+        updateTrackingAreas()
+        needsDisplay = true
+        onGrow?(ruleY + strip - old)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -1731,21 +1911,30 @@ final class BoardThread: NSView {
     @objc(mouseEntered:) override func mouseEntered(with event: NSEvent) { replyHovered = true }
     @objc(mouseExited:) override func mouseExited(with event: NSEvent) { replyHovered = false }
 
-    /// A click anywhere on the reply line puts the keyboard into it.
+    /// A click anywhere on the reply line puts the keyboard into it, the
+    /// caret where the click points.
     override func mouseDown(with event: NSEvent) {
         guard replyStrip.contains(convert(event.locationInWindow, from: nil)) else { return super.mouseDown(with: event) }
         enclosingCanvasWindow?.pressedInside()
-        if let board = reply.board { board.focus(reply) } else { window?.makeFirstResponder(reply) }
+        window?.makeFirstResponder(reply)
+        reply.placeCaret(atWindowPoint: event.locationInWindow)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private func sendNow() {
-        let words = reply.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let typed = reply.string
+        let words = typed.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !words.isEmpty else { return }
-        reply.stringValue = ""
+        // Cleared first: the note's change may build the card anew right away.
+        reply.set("")
         hasWords = false
-        onSend?(words)
+        guard onSend?(words) != false else {
+            reply.set(typed)
+            hasWords = true
+            return
+        }
+        fitReply()
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -1760,47 +1949,154 @@ final class BoardThread: NSView {
     static func number(_ v: Double) -> String { v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v) }
 }
 
-/// The reply line: Return sends, Shift+Return is a new line.
-final class BoardReplyField: NSTextField, NSTextFieldDelegate {
+/// The reply line: Return sends, Shift+Return (Option, Control) is a new
+/// line. Long words wrap and the line grows with them. A text view of its
+/// own, not a text field: a field lives in the window's one shared editor,
+/// so its caret and selection were gone as soon as another window took the
+/// keyboard, and its one line slid under the edges. The board keeps the view
+/// while the task is open and puts it into every card it builds anew, so
+/// the caret, the selection and ⌘Z live through a rebuild.
+final class BoardReplyField: PickableTextView, NSTextViewDelegate {
     let taskKey: String
     var onChange: ((String) -> Void)?
     var onSend: (() -> Void)?
+    /// The words need more lines or fewer.
+    var onHeight: (() -> Void)?
+    private var faint = Palette.gray(0.5)
+    private let typingUndo = UndoManager()
+    static let font = NSFont.systemFont(ofSize: 17)
+    /// One line of words and the room around it: the whole reply strip.
+    static let lineHeight: CGFloat = 24
+    static let room: CGFloat = 20
 
-    init(taskKey: String) {
+    init(taskKey: String, draft: String = "") {
         self.taskKey = taskKey
-        super.init(frame: .zero)
-        isBordered = false
+        let storage = NSTextStorage(), layout = SimpleLayoutManager(), container = NSTextContainer()
+        storage.addLayoutManager(layout)
+        container.lineFragmentPadding = 0
+        container.widthTracksTextView = true
+        layout.addTextContainer(container)
+        ownStorage = storage
+        super.init(frame: .zero, textContainer: container)
+        layout.selectionOwner = self
+        isRichText = false
+        importsGraphics = false
+        allowsUndo = true
         drawsBackground = false
-        focusRingType = .none
-        isEditable = true
-        isSelectable = true
-        usesSingleLineMode = true
-        lineBreakMode = .byTruncatingHead
+        isVerticallyResizable = false
+        isHorizontallyResizable = false
+        isAutomaticQuoteSubstitutionEnabled = false
+        isAutomaticDashSubstitutionEnabled = false
+        isAutomaticSpellingCorrectionEnabled = false
+        isAutomaticTextReplacementEnabled = false
+        textContainerInset = NSSize(width: 0, height: Self.room)
         delegate = self
+        string = draft
+        setSelectedRange(NSRange(location: (draft as NSString).length, length: 0))
     }
+
+    private let ownStorage: NSTextStorage
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    /// The note's ink; asked again at every rebuild, the theme may have changed.
+    func wear(_ look: BoardLook) {
+        faint = look.faint
+        let p = NSMutableParagraphStyle()
+        p.minimumLineHeight = Self.lineHeight
+        p.maximumLineHeight = Self.lineHeight
+        // The letters in the middle of their line, not at its foot.
+        let natural = Self.font.ascender - Self.font.descender
+        let lift = max(0, (Self.lineHeight - natural) / 2)
+        let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: look.ink, .paragraphStyle: p, .baselineOffset: lift]
+        typingAttributes = attributes
+        defaultParagraphStyle = p
+        textStorage?.setAttributes(attributes, range: NSRange(location: 0, length: textStorage?.length ?? 0))
+        insertionPointColor = look.ink
+        selectedTextAttributes = [.backgroundColor: Palette.selection(light: !look.dark)]
+        needsDisplay = true
+    }
 
-    override func mouseDown(with event: NSEvent) {
-        enclosingCanvasWindow?.pressedInside()
-        super.mouseDown(with: event)
+    /// As tall as its words in `width`, one line at least.
+    func height(for width: CGFloat) -> CGFloat {
+        if frame.width != width { setFrameSize(NSSize(width: width, height: frame.height)) }
+        guard let lm = layoutManager, let tc = textContainer else { return Self.lineHeight + 2 * Self.room }
+        lm.ensureLayout(for: tc)
+        return max(Self.lineHeight, ceil(lm.usedRect(for: tc).height)) + 2 * Self.room
+    }
+
+    /// New words put in by the board, not typed: an answer sent, or given back.
+    func set(_ words: String) {
+        string = words
+        setSelectedRange(NSRange(location: (words as NSString).length, length: 0))
+        typingUndo.removeAllActions()
+        needsDisplay = true
+    }
+
+    /// The caret where a click beside the words points.
+    func placeCaret(atWindowPoint p: NSPoint) {
+        setSelectedRange(NSRange(location: characterIndexForInsertion(at: convert(p, from: nil)), length: 0))
+    }
+
+    /// The line the caret stands in, in the view's own points.
+    var caretLine: NSRect {
+        guard let lm = layoutManager, let tc = textContainer else { return bounds }
+        lm.ensureLayout(for: tc)
+        let at = selectedRange().location, length = (string as NSString).length
+        var line = at >= length ? lm.extraLineFragmentRect : .zero
+        if line.isEmpty, length > 0 {
+            line = lm.lineFragmentRect(forGlyphAt: lm.glyphIndexForCharacter(at: min(at, length - 1)), effectiveRange: nil)
+        }
+        if line.isEmpty { line = NSRect(x: 0, y: 0, width: bounds.width, height: Self.lineHeight) }
+        return line.offsetBy(dx: textContainerOrigin.x, dy: textContainerOrigin.y)
+    }
+
+    // MARK: Keys
+
+    func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+        switch selector {
+        case #selector(NSResponder.insertNewline(_:)):
+            if NSApp.currentEvent?.type == .keyDown, NSApp.currentEvent?.modifierFlags.contains(.shift) == true { newLine() } else { onSend?() }
+        case #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), #selector(NSResponder.insertLineBreak(_:)):
+            newLine()
+        case #selector(NSResponder.cancelOperation(_:)):
+            window?.makeFirstResponder(board)
+        case #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:)):
+            break
+        default: return false
+        }
+        return true
+    }
+
+    func newLine() { insertText("\n", replacementRange: selectedRange()) }
+
+    func undoManager(for view: NSTextView) -> UndoManager? { typingUndo }
+
+    func textDidChange(_ notification: Notification) {
+        onChange?(string)
+        onHeight?()
+        needsDisplay = true
+        board?.revealCaret(of: self)
     }
 
     /// ⌘V with a picture (a screenshot) puts it into the answer as
     /// `[Image: <file>]`: the picture is saved next to the session and the
-    /// agent reads the file. A plain field editor drops pictures, so the
-    /// key is taken here before it.
+    /// agent reads the file. A plain text view has no Paste for a picture,
+    /// so the key is taken here before the menu.
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-        if mods == .command, InputSelection.isKey(event, "v", keyCode: 9), let editor = currentEditor(),
-           let mark = Self.pastePicture(from: CopyTarget.pasteboard) {
-            editor.insertText(mark)
-            onChange?(stringValue)
-            return true
-        }
+        if mods == .command, window?.firstResponder === self, InputSelection.isKey(event, "v", keyCode: 9), pastePictureMark() { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        if !pastePictureMark() { pasteAsPlainText(sender) }
+    }
+
+    private func pastePictureMark() -> Bool {
+        guard let mark = Self.pastePicture(from: CopyTarget.pasteboard) else { return false }
+        insertText(mark, replacementRange: selectedRange())
+        return true
     }
 
     /// The mark for a picture on the pasteboard, nil when there is text to
@@ -1823,14 +2119,27 @@ final class BoardReplyField: NSTextField, NSTextFieldDelegate {
         return "[Image: \(file.path)] "
     }
 
-    // Only over the part in sight: scrolled out of the board, the field's
-    // visible part is null, and AppKit throws on a null cursor rect (09.12:
-    // the exception stopped the whole canvas from drawing).
-    override func resetCursorRects() { if let area = cursorArea { addCursorRect(area, cursor: .iBeam) } }
+    // MARK: Mouse
 
-    func controlTextDidChange(_ obj: Notification) {
-        onChange?(stringValue)
-        board?.revealAboveButton(self)
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        enclosingCanvasWindow?.pressedInside()
+        board?.dropSelections(except: nil)
+        super.mouseDown(with: event)
+    }
+
+    override func letGo() {
+        super.letGo()
+        if !isHeld { board?.textLetGo() }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if board?.showCard(for: event, text: self) != true { super.rightMouseDown(with: event) }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        board?.showCard(for: event, text: self) == true ? nil : super.menu(for: event)
     }
 
     var board: NoteBoardView? {
@@ -1839,30 +2148,14 @@ final class BoardReplyField: NSTextField, NSTextFieldDelegate {
         return v as? NoteBoardView
     }
 
-    override func becomeFirstResponder() -> Bool {
-        let ok = super.becomeFirstResponder()
-        if ok { DispatchQueue.main.async { [weak self] in if let self { self.board?.revealAboveButton(self) } } }
-        return ok
-    }
+    var hovered = false { didSet { if hovered != oldValue { needsDisplay = true } } }
 
-    /// A right click while the line is in edit goes to the field editor:
-    /// the note's card there too, not macOS's menu.
-    func textView(_ view: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
-        var v = superview
-        while let s = v, !(s is NoteBoardView) { v = s.superview }
-        return (v as? NoteBoardView)?.showCard(for: event, text: view) == true ? nil : menu
-    }
-
-    override func rightMouseDown(with event: NSEvent) {
-        var v = superview
-        while let s = v, !(s is NoteBoardView) { v = s.superview }
-        if (v as? NoteBoardView)?.showCard(for: event, text: currentEditor() as? NSTextView) != true { super.rightMouseDown(with: event) }
-    }
-
-    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        if selector == #selector(NSResponder.insertNewline(_:)) { onSend?(); return true }
-        if selector == #selector(NSResponder.cancelOperation(_:)) { window?.makeFirstResponder(nil); return true }
-        return false
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard string.isEmpty, !hasMarkedText() else { return }
+        let words = NSAttributedString(string: L("Reply"), attributes: [
+            .font: Self.font, .foregroundColor: hovered ? insertionPointColor.withAlphaComponent(0.62) : faint])
+        words.draw(at: NSPoint(x: 0, y: Self.room + (Self.lineHeight - words.size().height) / 2))
     }
 }
 
@@ -1895,7 +2188,7 @@ final class BoardStatus: NSView {
         let bar = NSRect(x: 0, y: 30, width: bounds.width, height: 4)
         look.track.setFill()
         NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
-        (estimate.isOver() ? look.action : look.secondary).setFill()
+        look.secondary.setFill()
         NSBezierPath(roundedRect: NSRect(x: 0, y: bar.minY, width: max(4, bar.width * CGFloat(estimate.fraction())), height: 4),
                      xRadius: 2, yRadius: 2).fill()
     }
@@ -1938,7 +2231,7 @@ final class BoardRowButton: BoardButton {
                 path.fill()
             }
             // Under the pointer only the edge brightens (Kostya, 11.12): no fill.
-            (b.hovered ? look.ink.withAlphaComponent(0.32) : look.edgeHover.withAlphaComponent(look.edgeHover.alphaComponent * 0.8)).setStroke()
+            (b.hovered ? look.edgeChosen : look.edgeHover.withAlphaComponent(look.edgeHover.alphaComponent * 0.8)).setStroke()
             path.lineWidth = 1
             path.stroke()
             let s = NSAttributedString(string: title, attributes: [.font: Self.font, .foregroundColor: b.hovered ? look.ink : look.dim])
@@ -1950,16 +2243,14 @@ final class BoardRowButton: BoardButton {
 }
 
 /// Words of a message in the board's type, links and paths as in the For
-/// the agent tab. Shown whole, they are a text view: selectable, links
-/// open. A long one closed shows four lines fading out, drawn.
+/// the agent tab: selectable, links open. A long one closed is the same
+/// text with only its first four lines laid out, fading out.
 final class BoardMessage: NSView {
     static let shownLines = 4
     private(set) var isLong = false
     private let storage = NSTextStorage()
-    private let layout = NSLayoutManager()
+    private let layout = SimpleLayoutManager()
     private let container = NSTextContainer()
-    private var clamps = false
-    private var shownGlyphs = NSRange(location: 0, length: 0)
     override var isFlipped: Bool { true }
 
     init(_ words: String, width: CGFloat, look: BoardLook, clamped: Bool, color: NSColor? = nil) {
@@ -1975,39 +2266,51 @@ final class BoardMessage: NSView {
         layout.addTextContainer(container)
         layout.ensureLayout(for: container)
         var lineBottoms: [CGFloat] = []
-        var lineGlyphs: [NSRange] = []
-        layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { rect, _, _, glyphs, _ in
+        layout.enumerateLineFragments(forGlyphRange: layout.glyphRange(for: container)) { rect, _, _, _, _ in
             lineBottoms.append(rect.maxY)
-            lineGlyphs.append(glyphs)
         }
-        let whole = ceil(layout.usedRect(for: container).height)
         isLong = lineBottoms.count > Self.shownLines
-        clamps = isLong && clamped
-        if clamps {
-            shownGlyphs = NSUnionRange(lineGlyphs[0], lineGlyphs[Self.shownLines - 1])
-            setFrameSize(NSSize(width: width, height: ceil(lineBottoms[Self.shownLines - 1])))
-        } else {
-            let text = BoardTextView(frame: NSRect(x: 0, y: 0, width: width, height: whole), textContainer: container)
-            text.isEditable = false
-            text.isSelectable = true
-            text.drawsBackground = false
-            text.textContainerInset = .zero
-            text.linkTextAttributes = [.foregroundColor: look.secondary, .underlineStyle: NSUnderlineStyle.single.rawValue,
-                                       .cursor: NSCursor.pointingHand]
-            addSubview(text)
-            setFrameSize(NSSize(width: width, height: whole))
-        }
+        let clamps = isLong && clamped
+        let height = clamps ? ceil(lineBottoms[Self.shownLines - 1]) : ceil(layout.usedRect(for: container).height)
+        // Set back once measured: a closed message lays out no more than it shows.
+        if clamps { container.maximumNumberOfLines = Self.shownLines }
+        let text = BoardTextView(frame: NSRect(x: 0, y: 0, width: width, height: height), textContainer: container)
+        text.isVerticallyResizable = false
+        text.isHorizontallyResizable = false
+        text.isEditable = false
+        text.isSelectable = true
+        text.drawsBackground = false
+        text.textContainerInset = .zero
+        text.linkTextAttributes = [.foregroundColor: look.secondary, .underlineStyle: NSUnderlineStyle.single.rawValue,
+                                   .cursor: NSCursor.pointingHand]
+        text.selectedTextAttributes = [.backgroundColor: Palette.selection(light: !look.dark)]
+        layout.selectionOwner = text
+        text.fades = clamps
+        text.setFrameSize(NSSize(width: width, height: height))
+        addSubview(text)
+        setFrameSize(NSSize(width: width, height: height))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+}
 
-    /// Closed: the first lines, fading out over the last two.
+/// Something on the board that draws its words itself and may have an address in them.
+protocol BoardWithLink: NSView {
+    var linkToCopy: URL? { get }
+}
+
+/// A message's words as a text view on the board: a press there makes the
+/// note's window the active one, as anywhere else in it.
+final class BoardTextView: PickableTextView {
+    /// A closed message: its lines fade out over the last two.
+    var fades = false
+
     override func draw(_ dirtyRect: NSRect) {
-        guard clamps, let cg = NSGraphicsContext.current?.cgContext else { return }
+        guard fades, let cg = NSGraphicsContext.current?.cgContext else { return super.draw(dirtyRect) }
         cg.saveGState()
         cg.clip(to: bounds)
         cg.beginTransparencyLayer(auxiliaryInfo: nil)
-        layout.drawGlyphs(forGlyphRange: shownGlyphs, at: .zero)
+        super.draw(dirtyRect)
         if let fade = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
                                  colors: [Palette.shade.withAlphaComponent(0).cgColor, Palette.shade.cgColor] as CFArray,
                                  locations: [0, 1]) {
@@ -2017,11 +2320,12 @@ final class BoardMessage: NSView {
         cg.endTransparencyLayer()
         cg.restoreGState()
     }
-}
 
-/// A message's words as a text view on the board: a press there makes the
-/// note's window the active one, as anywhere else in it.
-final class BoardTextView: NSTextView {
+    override func letGo() {
+        super.letGo()
+        if !isHeld { board?.textLetGo() }
+    }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     private var board: NoteBoardView? {
@@ -2041,6 +2345,8 @@ final class BoardTextView: NSTextView {
 
     override func mouseDown(with event: NSEvent) {
         enclosingCanvasWindow?.pressedInside()
+        board?.dropSelections(except: self)
+        window?.makeFirstResponder(self)
         super.mouseDown(with: event)
     }
 }
@@ -2126,8 +2432,9 @@ final class BoardPoll: NSView {
 
 /// One option of a poll: the same row as More, with a circle (or its
 /// number) before the words.
-final class BoardOption: BoardButton {
+final class BoardOption: BoardButton, BoardWithLink {
     let title: String
+    var linkToCopy: URL? { LinkCard.first(in: title) }
 
     /// A five-pointed star filling `rect`, its points slightly round.
     static func star(in rect: NSRect) -> NSBezierPath {
@@ -2314,7 +2621,7 @@ struct BoardAgentEntry: Equatable {
 /// A card of the For the agent tab, in the shape of a task's card: the
 /// entry's name, the path or the address under it, no icon before them; on hover Copy and Open (Finder for a path), pills as tall as a
 /// task's pills. A click on the card opens it too.
-final class BoardAgentCard: BoardButton {
+final class BoardAgentCard: BoardButton, BoardWithLink {
     static let height: CGFloat = 66
     let entry: BoardAgentEntry
     private let look: BoardLook
@@ -2432,10 +2739,12 @@ final class BoardAgentCard: BoardButton {
     }
 
     func copyEntry() {
-        let pb = CopyTarget.pasteboard
-        pb.clearContents()
-        pb.setString(entry.kind == .link ? entry.value : (entry.value as NSString).expandingTildeInPath, forType: .string)
-        Toast.shared.show(L("Copied"), kind: .success, duration: 1.6)
+        let link = entry.kind == .link
+        CopyTarget.put(link ? entry.value : (entry.value as NSString).expandingTildeInPath, said: link ? L("Link copied") : L("Path copied"))
+    }
+
+    var linkToCopy: URL? {
+        entry.kind == .link ? URL(string: entry.value) : URL(fileURLWithPath: (entry.value as NSString).expandingTildeInPath)
     }
 
     static var opener: (BoardAgentEntry) -> Void = { entry in
@@ -2466,14 +2775,20 @@ final class BoardHeading: NSView {
 
 final class BoardNotesCard: NSView {
     private let look: BoardLook
-    let text = NSTextView(frame: .zero)
+    let text: BoardTextView
     static let pad: CGFloat = 18
     override var isFlipped: Bool { true }
 
     init(blocks: [NoteBoardModel.NotesBlock], width: CGFloat, look: BoardLook) {
         self.look = look
+        let storage = NSTextStorage(), layout = SimpleLayoutManager(), container = NSTextContainer()
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        text = BoardTextView(frame: .zero, textContainer: container)
+        layout.selectionOwner = text
         super.init(frame: NSRect(x: 0, y: 0, width: width, height: 0))
         let inner = width - 2 * Self.pad
+        text.selectedTextAttributes = [.backgroundColor: Palette.selection(light: !look.dark)]
         text.isEditable = false
         text.isSelectable = true
         text.drawsBackground = false
@@ -2542,6 +2857,13 @@ final class BoardNotesCard: NSView {
         if let paths = try? NSRegularExpression(pattern: "(?<![\\w:/.])(~/|/)[^\\s,;«»\"']+") {
             for m in paths.matches(in: words.string, range: all) {
                 words.addAttribute(.foregroundColor, value: Palette.code.on(light: !look.dark), range: m.range)
+                // A right click copies it; "/usage" is a command, not a path.
+                var r = m.range
+                while r.length > 1, ".:)]".contains(s.substring(with: NSRange(location: NSMaxRange(r) - 1, length: 1))) { r.length -= 1 }
+                let path = s.substring(with: r)
+                if path.dropFirst(path.hasPrefix("~/") ? 2 : 1).contains("/") || SimpleMarkdown.existingFile(path) != nil {
+                    words.addAttribute(.notePath, value: path, range: r)
+                }
             }
         }
         if let links = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {

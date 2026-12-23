@@ -20,6 +20,11 @@ final class GridBackdropView: NSView {
     private let cols = CAReplicatorLayer()
     private let tile = CALayer()
     private var tileKey = ""
+    /// What Solid shows: a shade, a picture over it, and Dim over both.
+    private let ground = CALayer()
+    private let shadeOver = CALayer()
+    private(set) var groundPicture: CGImage?
+    private(set) var groundTone = Theme.solidCanvas
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -34,6 +39,16 @@ final class GridBackdropView: NSView {
         rows.addSublayer(cols)
         container.addSublayer(rows)
         host.addSublayer(container)
+        ground.isHidden = true
+        ground.contentsGravity = .resizeAspectFill
+        ground.masksToBounds = true
+        ground.isOpaque = true
+        ground.backgroundColor = groundTone.cgColor
+        shadeOver.backgroundColor = Palette.shade.cgColor
+        shadeOver.opacity = 0
+        ground.addSublayer(shadeOver)
+        host.addSublayer(ground)
+        placeGround()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -44,7 +59,7 @@ final class GridBackdropView: NSView {
     /// Option+LMB, scrolling and zoom stay in Qeepl.
     var isTransparent = false { didSet { restyle() } }
 
-    /// Solid: one flat grey, no dots; the near-black with
+    /// Solid: the picked ground and no dots; the near-black with
     /// dots read as "just black".
     var isSolid = false { didSet { restyle() } }
 
@@ -52,9 +67,55 @@ final class GridBackdropView: NSView {
 
     private func restyle() {
         host.backgroundColor = isTransparent ? Palette.shade.withAlphaComponent(0.012).cgColor
-            : isSolid ? Theme.solidCanvas.cgColor
+            : isSolid ? groundTone.cgColor
             : Theme.canvasBackground.cgColor
         container.isHidden = isTransparent || isSolid
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ground.isHidden = !isSolid
+        CATransaction.commit()
+    }
+
+    /// Sets the ground of Solid, fading from the one before when `animated`.
+    func setGround(tone: NSColor, picture: CGImage?, dim: CGFloat, animated: Bool) {
+        groundTone = tone
+        groundPicture = picture
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if animated, isSolid, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CATransition()
+            fade.type = .fade
+            fade.duration = 0.35
+            ground.add(fade, forKey: "ground")
+        }
+        ground.backgroundColor = tone.cgColor
+        ground.contents = picture
+        shadeOver.opacity = Float(dim)
+        if isSolid { host.backgroundColor = tone.cgColor }
+        CATransaction.commit()
+    }
+
+    /// Only Dim moved (its slider): at once, without a fade.
+    func setDim(_ dim: CGFloat) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        shadeOver.opacity = Float(dim)
+        CATransaction.commit()
+    }
+
+    var groundDim: CGFloat { CGFloat(shadeOver.opacity) }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        placeGround()
+    }
+
+    private func placeGround() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        ground.frame = bounds
+        shadeOver.frame = bounds
+        CATransaction.commit()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }

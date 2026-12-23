@@ -147,10 +147,15 @@ extension CanvasWindowView {
         retakeStill()
     }
 
+    /// The terminal printed or changed size since its still.
+    var stillIsStale: Bool {
+        guard sleepView != nil, let terminal = liveTerminal else { return false }
+        return outputStamp > stillStamp || stillTerminalSize != terminal.frame.size
+    }
+
     /// Re-renders the still if the terminal printed or changed size since.
     func redrawStillIfStale() {
-        guard sleepView != nil, let terminal = liveTerminal else { return }
-        if outputStamp > stillStamp || stillTerminalSize != terminal.frame.size { retakeStill() }
+        if stillIsStale { retakeStill() }
     }
 
     /// A still with the views over the terminal in it is retaken whole by
@@ -164,7 +169,7 @@ extension CanvasWindowView {
     private var shownOverTerminal: [NSView] {
         guard let terminal = liveTerminal, let host = terminal.superview,
               let index = host.subviews.firstIndex(of: terminal) else { return [] }
-        return host.subviews[(index + 1)...].filter { $0 !== sleepView && !$0.isHidden }
+        return host.subviews[(index + 1)...].filter { $0 !== sleepView && !$0.isHidden && !($0 is LoadingView) }
     }
 
     /// The still with everything over the terminal drawn into it; those
@@ -177,7 +182,7 @@ extension CanvasWindowView {
         guard sleepView != nil else { return false }
         let came = shownOverTerminal
         let overlays = sleepHid + came
-        guard !overlays.isEmpty else { return false }
+        guard !overlays.isEmpty, !came.contains(where: { ($0 as? SimpleClaudeView)?.isReading == true }) else { return false }
         redrawStill(with: overlays)
         sleepHid = overlays
         for v in came { v.isHidden = true }
@@ -311,8 +316,9 @@ extension CanvasWindowView {
 }
 
 /// Draws the views over sleeping terminals into their stills, one window at
-/// a time and only while the camera rests and no button is down: each costs
-/// tens of milliseconds of the main thread.
+/// a time and only while the camera rests and the person's hands do (no
+/// button, pinch, scroll or key, `RestWork`): each costs tens of milliseconds
+/// of the main thread, and the next waits twice as long as the last took.
 @MainActor
 final class StillComposer {
     static let shared = StillComposer()
@@ -346,9 +352,10 @@ final class StillComposer {
         queue.removeAll { $0.window?.sleepView == nil }
         guard let w = queue.first?.window else { return }
         let quiet = Date().timeIntervalSince(w.controller?.cameraMovedAt ?? .distantPast) >= Self.rest
-        guard quiet, NSEvent.pressedMouseButtons == 0 else { return schedule(after: Self.rest) }
+        guard quiet else { return schedule(after: Self.rest) }
+        guard RestWork.mayRun() else { return schedule(after: RestWork.wait(floor: Self.gap)) }
         queue.removeFirst()
-        w.composeStill()
+        RestWork.run { w.composeStill() }
         schedule(after: Self.gap)
     }
 
@@ -382,10 +389,26 @@ final class RenderSleepClock {
         if windows.count == 0 { timer?.invalidate(); timer = nil }
     }
 
+    /// Stills of windows that printed since, taken again: not while the
+    /// person pinches or scrolls, oldest first and only for `budget`; what is
+    /// left goes next second. Typing does not hold them: one tick is short.
+    /// (23.12: every sleeping window that printed was drawn in the same tick,
+    /// also in the middle of a pinch.)
     private func tick() {
-        for w in windows.allObjects where !w.isParked { w.redrawStillIfStale() }
-        if windows.count == 0 { timer?.invalidate(); timer = nil }
+        defer { if windows.count == 0 { timer?.invalidate(); timer = nil } }
+        let due = windows.allObjects.filter { !$0.isParked && $0.stillIsStale }.sorted { $0.stillStamp < $1.stillStamp }
+        guard !due.isEmpty, RestWork.mayRun(keys: false) else { return }
+        RestWork.run {
+            let start = CACurrentMediaTime()
+            for w in due {
+                w.redrawStillIfStale()
+                if CACurrentMediaTime() - start > Self.budget { break }
+            }
+        }
     }
+
+    /// Main-thread time the stills may take in one tick before the rest wait.
+    static let budget: CFTimeInterval = 0.012
 }
 
 // MARK: Pictures of resting windows

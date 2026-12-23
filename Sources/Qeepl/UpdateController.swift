@@ -6,7 +6,6 @@ import Sparkle
 /// installs the staged update on the next quit (Sparkle keeps it).
 final class UpdateController: NSObject, SPUUpdaterDelegate {
     static let shared = UpdateController()
-    weak var controller: CanvasViewController?
     private var updater: SPUUpdater?
     private let driver = BannerUpdateDriver()
 
@@ -26,7 +25,14 @@ final class UpdateController: NSObject, SPUUpdaterDelegate {
         let quiet = [CGEventType.keyDown, .keyUp, .flagsChanged].map {
             CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0)
         }.min() ?? .infinity
-        return typingPauseBlocker(quietFor: quiet)
+        return typingPauseBlocker(quietFor: quiet) ?? busyBlocker(perCore: MacLoad.nowPerCore, cores: MacLoad.coresNow)
+    }
+
+    /// A Mac this busy restarts slowly, and its keeper answers late (0.4.503,
+    /// 23.12: the Air updated under a booting simulator and lost five agents).
+    static func busyBlocker(perCore: Double, cores: Int) -> String? {
+        guard perCore > MacLoad.busyAbove else { return nil }
+        return "the Mac is busy (load \(Int(perCore * Double(cores))) on \(cores) cores); waiting for it to calm down"
     }
 
     func start() {

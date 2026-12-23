@@ -149,7 +149,7 @@ final class TerminalPresets {
 }
 
 /// What the new terminal's picker shows and picks, apart from drawing.
-/// Rows: the presets, then "Terminal" (the plain shell) last.
+/// Rows: "Terminal" (the plain shell) first, then the presets.
 struct TerminalPresetPickerModel {
     enum Choice: Equatable {
         case preset(TerminalPreset)
@@ -158,19 +158,23 @@ struct TerminalPresetPickerModel {
     }
 
     let presets: [TerminalPreset]
-    private(set) var selection = 0
+    /// Row 0 is the plain shell, row i ≥ 1 is presets[i - 1]. Enter right
+    /// away starts the first preset; the shell is Esc.
+    private(set) var selection: Int
 
-    init(presets: [TerminalPreset]) { self.presets = presets }
+    init(presets: [TerminalPreset]) {
+        self.presets = presets
+        selection = presets.isEmpty ? 0 : 1
+    }
 
     var rowCount: Int { presets.count + 1 }
-    var shellRow: Int { presets.count }
 
     mutating func step(_ delta: Int) { select(selection + delta) }
     mutating func select(_ row: Int) { selection = min(max(0, row), rowCount - 1) }
 
     func choice(row: Int? = nil) -> Choice {
         let r = row ?? selection
-        return r >= 0 && r < presets.count ? .preset(presets[r]) : .shell
+        return r >= 1 && r <= presets.count ? .preset(presets[r - 1]) : .shell
     }
 
     /// 1…9 pick that preset at once; past the list, nothing.

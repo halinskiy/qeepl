@@ -7,6 +7,8 @@ import AppKit
 final class TelegramBot {
     static let shared = TelegramBot()
     nonisolated static let available = false
+    /// Away = an hour without touching either Mac (PersonRelay reads it too).
+    static let awayAfter: TimeInterval = 3600
     weak var controller: CanvasViewController?
 
     enum Settings {
@@ -61,4 +63,10 @@ extension CanvasWindowView {
     func seenOnOtherMac() {
         if needsAttention { needsAttention = false }
     }
+}
+
+/// The bot's words other parts of Qeepl read: no prompt comes from a phone here.
+enum TelegramText {
+    static let phoneRules = ""
+    static func isFromPhone(_ prompt: String) -> Bool { false }
 }

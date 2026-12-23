@@ -65,7 +65,7 @@ final class PlusCellView: NSView {
         outline.fillColor = nil
         outline.lineCap = .butt
         addSubview(knob)
-        caption.textColor = Palette.ink.withAlphaComponent(0.55)
+        caption.textColor = Wallpaper.ink.withAlphaComponent(0.55)
         caption.alignment = .center
         caption.isHidden = true
         addSubview(caption)
@@ -148,7 +148,14 @@ final class PlusCellView: NSView {
     /// The dashed line in the onboarding page's colours: white at rest, the
     /// dock knob's blue while the pointer is anywhere in the cell.
     static func outlineColor(lit: Bool) -> NSColor {
-        lit ? LinkLayerView.blue.withAlphaComponent(0.9) : Palette.ink.withAlphaComponent(0.6)
+        lit ? LinkLayerView.blue.withAlphaComponent(0.9) : Wallpaper.ink.withAlphaComponent(0.6)
+    }
+
+    /// The canvas turned light or dark under it.
+    func takeInk() {
+        caption.textColor = Wallpaper.ink.withAlphaComponent(0.55)
+        outline.strokeColor = Self.outlineColor(lit: knob.lit).cgColor
+        knob.restyle()
     }
     var outlineIsLit: Bool { outline.strokeColor == Self.outlineColor(lit: true).cgColor }
 
@@ -262,7 +269,7 @@ final class PlusKnob: BannerControl {
         disc.backgroundColor = on ? (pressed || cellPressed ? LinkLayerView.blue : LinkLayerView.hoverBlue).cgColor
             : NSColor.clear.cgColor
         disc.shadowOpacity = on ? 0.55 : 0
-        icon.strokeColor = (on ? Palette.onAccent : Palette.ink).cgColor
+        icon.strokeColor = (on ? Palette.onAccent : Wallpaper.ink).cgColor
         // The growth goes on our own layers: AppKit resets the transform of
         // the view's layer whenever it sets the frame.
         let grow = on ? CATransform3DMakeScale(1.15, 1.15, 1) : CATransform3DIdentity

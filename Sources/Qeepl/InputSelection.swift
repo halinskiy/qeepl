@@ -11,7 +11,6 @@ final class InputSelection {
     private unowned let terminal: TerminalView
     let view = InputSelectionView()
     var send: (Data) -> Void = { _ in }
-    var rowHeight: () -> CGFloat = { 16 }
     /// The whole box (⌘A): its rows, where each one's words start and end.
     private var box: [(row: Int, start: Int, end: Int, text: String)]?
     /// Shift+arrows: letters of Claude's text from the cursor, negative to its left.
@@ -236,10 +235,10 @@ final class InputSelection {
 
     // MARK: Pictures in the box
 
-    nonisolated(unsafe) private static let tagPattern = try! NSRegularExpression(pattern: #"\[Image #(\d+)\]"#)
+    nonisolated private static let tagPattern = try! NSRegularExpression(pattern: #"\[Image #(\d+)\]"#)
     /// The same across a wrap: Claude breaks "[Image #38]" at its space and
     /// the space goes, so the rows joined read "[Image#38]".
-    nonisolated(unsafe) private static let wrappedTagPattern = try! NSRegularExpression(pattern: #"\[Image ?#(\d+)\]"#)
+    nonisolated private static let wrappedTagPattern = try! NSRegularExpression(pattern: #"\[Image ?#(\d+)\]"#)
 
     /// The tags of the box's rows read as one text: each with its pieces, one
     /// per row it lies on (03.12: a tag wrapped onto the next row opened on
@@ -447,10 +446,7 @@ final class InputSelection {
         // queued prompt, but this terminal sends it as a plain Return unless
         // the program asks for the kitty keys, which Claude does not: the
         // prompt only queued (03.12).
-        if e.keyCode == 36 || e.keyCode == 76, mods == .control, let keys = sendNowKeys() {
-            send(keys)
-            return true
-        }
+        if e.keyCode == 36 || e.keyCode == 76, mods == .control, sendNow() { return true }
         if mods == .command, Self.isKey(e, "a", keyCode: 0) { return selectAll() }
         // Nothing picked in the box (a stale empty span): ⌘C goes on to the
         // words selected elsewhere, the simple view's above all.
@@ -675,6 +671,40 @@ final class InputSelection {
         return Self.joinRows(rows.map(\.text), width: terminal.terminalDimensions.cols - 4)
     }
 
+    /// Nothing typed: an empty row, or one grey line with the cursor at its
+    /// start (any of Claude's hints, or the prompt it suggests).
+    var boxIsEmpty: Bool {
+        guard let rows = Self.boxRows(screen), rows.count == 1 else { return false }
+        if rows[0].text.isEmpty { return true }
+        return cursor().map { $0.row == rows[0].row && $0.col == rows[0].start } ?? false
+    }
+
+    /// The command Enter runs now, with "/" typed: the box's words, but with
+    /// a command half typed the one Claude's list under the box has picked
+    /// ("/mod" runs "/model"), and without Claude's grey hint of its
+    /// arguments ("/model [model]"): both stood in the conversation as if
+    /// sent (12.12, Kostya: "/mod" looked sent as a prompt).
+    func commandToRun() -> String? {
+        guard let typed = boxText()?.trimmingCharacters(in: .whitespacesAndNewlines),
+              typed.hasPrefix("/"), !typed.contains("\n") else { return nil }
+        return Self.commandToRun(typed: typed, screen: screen)
+    }
+
+    nonisolated static func commandToRun(typed: String, screen rows: [String]) -> String {
+        var words = typed.replacingOccurrences(of: #"\s+[\[<][^\]>]*[\]>]$"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        guard !words.contains(" "), let upper = ClaudeScreen.ruleRow(rows),
+              let lower = ((upper + 1)..<rows.count).first(where: { ClaudeScreen.isRule(rows[$0]) }) else { return words }
+        for row in rows[(lower + 1)...].prefix(4) {
+            let line = row.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("❯") else { continue }
+            let picked = line.dropFirst().trimmingCharacters(in: .whitespaces).prefix { $0 != " " }
+            if picked.hasPrefix("/"), picked.count > 1 { words = String(picked) }
+            break
+        }
+        return words
+    }
+
     /// Claude's grey words in an empty box.
     nonisolated static func isHint(_ text: String) -> Bool {
         if text.isEmpty { return true }
@@ -728,6 +758,46 @@ final class InputSelection {
         return Self.queueUps(rows, cursorRow: nil) != nil ? Data([0x18, 0x13]) : nil
     }
 
+    /// Ctrl+Return, and "send now" under a queued prompt. Claude keeps the
+    /// prompt back without a word while it compacts the conversation
+    /// (2.1.346). Alive, the compaction goes on and the person is told when
+    /// the prompt goes. With no answer from the API it would hold the prompt
+    /// for minutes (3, then up to 10 more: a request lost on a bad line), and
+    /// sending again is how a person gets past that: Esc drops the dead
+    /// request, Claude sends the prompt at once and compacts first by itself
+    /// when the conversation is full. False without Claude's box.
+    func sendNow() -> Bool {
+        let rows = screen
+        guard let keys = sendNowKeys() else {
+            // Nothing typed, nothing queued: a dead /compact starts again.
+            guard boxIsEmpty, ClaudeScreen.unanswered(rows), ClaudeScreen.lastCommand(rows) == "/compact" else { return false }
+            send(Data([0x1B]))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+                guard let self, self.boxIsEmpty else { return }
+                self.send(Data("/compact".utf8))
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.send(Data([0x0D])) }
+            }
+            Toast.shared.show(L("No API answer, compacting again"), kind: .info)
+            return true
+        }
+        send(keys)
+        // What became of it: a turn that waits is cut at once and the prompt is out of the queue.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.freeHeldPrompt() }
+        return true
+    }
+
+    func freeHeldPrompt() {
+        let rows = screen
+        guard boxIsEmpty, Self.queueUps(rows, cursorRow: nil) != nil else { return }
+        if ClaudeScreen.unanswered(rows) {
+            send(Data([0x1B]))
+            Toast.shared.show(L("No API answer, sending again"), kind: .info)
+            Log.info("input", "a prompt held by an unanswered compaction: Esc, it goes again")
+        } else if ClaudeScreen.isCompacting(rows) {
+            Toast.shared.show(L("Compacting, your prompt goes next"), kind: .info)
+        }
+    }
+
     /// How many ↑ bring Claude's queue into its box: one from the box's first
     /// row, more from a lower row (↑ walks up the box first). Nil when no
     /// prompt waits: no "⎿  Queued · … to send now" above the box and no
@@ -746,7 +816,7 @@ final class InputSelection {
 
     // MARK: Selecting
 
-    private var screen: [String] {
+    var screen: [String] {
         terminal.visibleRowsText(0..<max(0, terminal.terminalDimensions.rows))
     }
 
@@ -774,15 +844,20 @@ final class InputSelection {
     /// Cut: what is selected in the box goes to the pasteboard and out of the box.
     func cutForCard() {
         if isActive {
-            copySelection()
-            deleteSelection()
-            return clear()
+            let words = pickedWords
+            guard !words.isEmpty else { return clear() }
+            CopyTarget.cut(words) {
+                deleteSelection()
+                clear()
+                return true
+            }
+            return
         }
         guard let span = mouseSpan(), let picked = terminal.getSelection() else { return }
-        let pb = CopyTarget.pasteboard
-        pb.clearContents()
-        pb.setString(picked.trimmingCharacters(in: .newlines), forType: .string)
-        deleteMouseSelection(span)
+        CopyTarget.cut(picked.trimmingCharacters(in: .newlines)) {
+            deleteMouseSelection(span)
+            return true
+        }
     }
 
     /// Copy what ⌘A or Shift selected in the box; false when nothing is.
@@ -845,18 +920,19 @@ final class InputSelection {
         }
     }
 
+    /// The words ⌘A or Shift selected in the box.
+    private var pickedWords: String {
+        if let box { return box.map(\.text).joined(separator: "\n") }
+        guard let a = anchor else { return "" }
+        let lo = min(a.offset, a.offset + span), hi = max(a.offset, a.offset + span)
+        return lo < hi ? String(a.layout.text[lo..<hi]) : ""
+    }
+
     @discardableResult
     private func copySelection() -> Bool {
-        var words = ""
-        if let box { words = box.map(\.text).joined(separator: "\n") }
-        else if let a = anchor {
-            let lo = min(a.offset, a.offset + span), hi = max(a.offset, a.offset + span)
-            if lo < hi { words = String(a.layout.text[lo..<hi]) }
-        }
+        let words = pickedWords
         guard !words.isEmpty else { return false }
-        let pb = CopyTarget.pasteboard
-        pb.clearContents()
-        pb.setString(words, forType: .string)
+        CopyTarget.put(words)
         return true
     }
 
@@ -956,6 +1032,7 @@ final class InputSelectionView: NSView {
 /// "[Image #N]" in Claude's box under the pointer: Claude's orange behind
 /// its letters, exactly its cells, the hand, and a click opens the picture
 /// (29.11). Takes the mouse only there.
+@MainActor
 final class InputTagView: NSView, CursorProviding {
     weak var owner: InputSelection?
     private var hovered: InputSelection.PictureTag?
@@ -1040,7 +1117,7 @@ final class InputTagView: NSView, CursorProviding {
         let all = MainActor.assumeIsolated { owner?.pictureTags() ?? [] }
         let lit = Self.showAlways ? all : hovered.map { h in all.filter { $0.n == h.n } } ?? []
         guard !lit.isEmpty, let ctx = NSGraphicsContext.current?.cgContext,
-              let term = MainActor.assumeIsolated({ owner?.terminalFont }) else { return }
+              let term = owner?.terminalFont else { return }
         // The letters over it, dark, each in its own cell as the terminal draws them.
         let attrs: [NSAttributedString.Key: Any] = [.font: term, .foregroundColor: Palette.gray(0.1)]
         for t in lit {

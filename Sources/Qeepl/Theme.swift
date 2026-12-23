@@ -92,32 +92,43 @@ enum Theme {
         return noteColors.first { $0.id == mapped } ?? noteColors[0]
     }
 
-    /// Note archive picker (0.4.93), styled after /resume. It follows the
-    /// note appearance: dark notes, dark picker; light notes, light picker.
-    /// Muted text keeps 4.5:1 on the selected row too.
-    struct PickerPalette {
-        let background, border, text, strong, muted, separator, selection, bar, highlight: NSColor
-        let shadowOpacity: Float
-        let isDark: Bool
-    }
-    static func archivePicker(dark: Bool) -> PickerPalette {
-        dark
-            ? PickerPalette(background: NSColor(hex: 0x151515),
-                            border: NSColor(white: 1, alpha: 0.12),
-                            text: NSColor(hex: 0xD9D9D9), strong: NSColor(hex: 0xFFFFFF),
-                            muted: NSColor(hex: 0x9A9A9A), separator: NSColor(white: 1, alpha: 0.10),
-                            selection: NSColor(white: 1, alpha: 0.09), bar: NSColor(hex: 0xFFFFFF),
-                            highlight: NSColor(white: 1, alpha: 0.20), shadowOpacity: 0.5, isDark: true)
-            : PickerPalette(background: NSColor(hex: 0xFFFFFF),
-                            border: NSColor(white: 0, alpha: 0.10),
-                            text: NSColor(hex: 0x1D1D1F), strong: NSColor(hex: 0x000000),
-                            muted: NSColor(hex: 0x63666E), separator: NSColor(white: 0, alpha: 0.08),
-                            selection: NSColor(white: 0, alpha: 0.06), bar: NSColor(hex: 0x1D1D1F),
-                            highlight: NSColor(white: 0, alpha: 0.10), shadowOpacity: 0.22, isDark: false)
-    }
-
     // HUD
     static let hudBackground = NSColor(hex: 0x151515, alpha: 0.94)
     static let hudBorder = NSColor(white: 1.0, alpha: 0.12)
     static let hudText = NSColor(white: 1.0, alpha: 0.85)
+}
+
+/// The grounds of the Solid canvas. `tone` is what a picture is on average: it stands there until the picture is
+/// decoded, and says whether the ground is light.
+extension Wallpaper {
+    static let pictures: [Wallpaper] = [
+        .init("prism", "Prism", .picture, NSColor(hex: 0x5F5372)),
+        .init("afterhours", "After Hours", .picture, NSColor(hex: 0x4D4C4F)),
+        .init("nebula", "Nebula", .picture, NSColor(hex: 0x4B4396)),
+        .init("haze", "Haze", .picture, NSColor(hex: 0x645F6C)),
+        .init("dusk", "Dusk", .picture, NSColor(hex: 0x554C63)),
+        .init("clay", "Clay", .picture, NSColor(hex: 0x654D45)),
+        .init("smoke", "Smoke", .picture, NSColor(hex: 0x3C3D40)),
+        .init("tide", "Tide", .picture, NSColor(hex: 0x28414C)),
+        .init("moss", "Moss", .picture, NSColor(hex: 0x3C4234)),
+        .init("opal", "Opal", .picture, NSColor(hex: 0xCDCED4)),
+        .init("pearl", "Pearl", .picture, NSColor(hex: 0xE7E7F0)),
+    ]
+    /// Stone, metal, clay and chalk: nearly gray, an even ladder from black to white.
+    static let plains: [Wallpaper] = [
+        .init("ink", "Ink", .plain, NSColor(hex: 0x121315)),
+        .init("graphite", "Graphite", .plain, Theme.solidCanvas),
+        .init("iron", "Iron", .plain, NSColor(hex: 0x4A5157)),
+        .init("umber", "Umber", .plain, NSColor(hex: 0x6A5E56)),
+        .init("lichen", "Lichen", .plain, NSColor(hex: 0x717B6D)),
+        .init("steel", "Steel", .plain, NSColor(hex: 0x7C8893)),
+        .init("taupe", "Taupe", .plain, NSColor(hex: 0xA6988E)),
+        .init("mist", "Mist", .plain, NSColor(hex: 0xAAB7BC)),
+        .init("stone", "Stone", .plain, NSColor(hex: 0xD3CFC8)),
+        .init("chalk", "Chalk", .plain, NSColor(hex: 0xEFECE8)),
+    ]
+    /// A color saved as "#RRGGBB": what the person's own picture is on average.
+    static func tone(_ hex: String) -> NSColor? {
+        UInt32(hex.dropFirst(), radix: 16).map { NSColor(hex: $0) }
+    }
 }

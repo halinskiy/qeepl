@@ -121,6 +121,9 @@ class BannerControl: NSView {
     /// Draws the current state; subclasses set their colors here.
     func restyle() {}
 
+    /// Lit when it comes under a pointer that stands still.
+    var litUnderStillPointer: Bool { false }
+
     /// QA renders of the hover state.
     func setHoveredForTesting(_ on: Bool) { hovered = on }
 
@@ -131,6 +134,15 @@ class BannerControl: NSView {
                                owner: self, userInfo: nil)
         addTrackingArea(t)
         tracking = t
+        // A control that came or moved under a pointer that stands still gets
+        // no mouseEntered: a toast's Cancel, made anew as its words change,
+        // stayed unlit under the pointer (18.12). Not for menus: a card opens
+        // under the pointer, and a row lights only once the pointer moves.
+        if litUnderStillPointer, let window, window.isVisible {
+            let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            hovered = !isHidden && visibleRect.contains(p)
+            if !hovered { pressed = false }
+        }
     }
 
     /// The label inside never takes the click: the whole pill is the button.
@@ -151,6 +163,37 @@ class BannerControl: NSView {
     override func accessibilityPerformPress() -> Bool {
         onClick?()
         return true
+    }
+}
+
+/// The states of every white pill (the update banner's action, What's New,
+/// a toast's button, the toolbar's chosen tool): greyer under the pointer,
+/// greyer still while pressed, as the white buttons of dark interfaces do.
+/// #F2 that turned white was no hover to the eye, and the pill's shadow is
+/// cut at its edge, so it never showed (Костя 18.12: «ховер у ВСЕХ кнопок
+/// должен быть»; `HoverVisibilityTests`).
+enum LightPill {
+    static let rest = Palette.neutral(0xF2F2F2)
+    static let hover = Palette.neutral(0xD6D6D6)
+    static let press = Palette.neutral(0xC4C4C4)
+
+    /// The pill's own shadow.
+    struct Shadow {
+        var opacity: Float
+        var radius: CGFloat
+        var y: CGFloat
+    }
+
+    static func restyle(_ layer: CALayer?, hovered: Bool, pressed: Bool, shadow: Shadow) {
+        guard let layer else { return }
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.allowsImplicitAnimation = true
+            layer.backgroundColor = (pressed ? press : hovered ? hover : rest).cgColor
+        }
+        layer.shadowOpacity = shadow.opacity
+        layer.shadowRadius = shadow.radius
+        layer.shadowOffset = CGSize(width: 0, height: shadow.y)
     }
 }
 
@@ -195,11 +238,7 @@ final class BannerPill: BannerControl {
             layer?.shadowOpacity = 0
             return
         }
-        let bg = pressed ? Palette.neutral(0xE2E2E2) : hovered ? Palette.neutral(0xFFFFFF) : Palette.neutral(0xF2F2F2)
-        layer?.backgroundColor = bg.cgColor
-        layer?.shadowOpacity = hovered ? 0.55 : 0.45
-        layer?.shadowRadius = hovered ? 10 : 7
-        layer?.shadowOffset = CGSize(width: 0, height: hovered ? -6 : -4)
+        LightPill.restyle(layer, hovered: hovered, pressed: pressed, shadow: .init(opacity: 0.45, radius: 7, y: -4))
     }
 }
 

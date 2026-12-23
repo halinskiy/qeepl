@@ -49,7 +49,7 @@ final class SettingsRow: NSView {
     var refresh: () -> Void = {}
     private var actions: [ClosureTarget] = []
     private var tracking: NSTrackingArea?
-    private var hovered = false { didSet { if hovered != oldValue { restyle() } } }
+    private(set) var hovered = false { didSet { if hovered != oldValue { restyle() } } }
     private var pressed = false { didSet { if pressed != oldValue { restyle() } } }
     /// A click anywhere on the row but its control (the bot opens its page).
     var onClick: (() -> Void)? {
@@ -98,7 +98,7 @@ final class SettingsRow: NSView {
     }
 
     override var isFlipped: Bool { true }
-    var height: CGFloat { control is NSSlider ? 66 : detailLabel == nil ? 44 : 56 }
+    var height: CGFloat { control is NSSlider ? 66 : leading is LoadingThumb ? 56 : detailLabel == nil ? 44 : 56 }
 
     private init(_ title: String, detail: String?, control: NSView, value: NSTextField? = nil, dot: NSColor? = nil) {
         self.title = title
@@ -263,8 +263,9 @@ final class SettingsRow: NSView {
     /// A row that only opens a page: a quiet value or the green check of
     /// something set up before its chevron.
     static func page(_ title: String, detail: String? = nil, dot: NSColor? = nil, value: String? = nil,
-                     check: Bool = false, theme: ColorTheme? = nil, action: @escaping () -> Void) -> SettingsRow {
-        let row = SettingsRow(title, detail: detail, control: TrailingView(value: value, check: check, theme: theme), dot: dot)
+                     check: Bool = false, theme: ColorTheme? = nil, wallpaper: Wallpaper? = nil,
+                     loading: LoadingScreen? = nil, action: @escaping () -> Void) -> SettingsRow {
+        let row = SettingsRow(title, detail: detail, control: TrailingView(value: value, check: check, theme: theme, wallpaper: wallpaper, loading: loading), dot: dot)
         row.opensPage(action)
         return row
     }
@@ -278,6 +279,18 @@ final class SettingsRow: NSView {
         row.setAccessibilityElement(true)
         row.setAccessibilityRole(.button)
         row.setAccessibilityLabel(theme.name)
+        return row
+    }
+
+    /// A loading screen to pick: its picture before the name, the check on the one in use.
+    static func loading(_ style: LoadingScreen, chosen: Bool, action: @escaping () -> Void) -> SettingsRow {
+        let row = SettingsRow(style.name, detail: nil, control: TrailingView(value: nil, check: chosen))
+        row.leading = LoadingThumb(style, chosen: chosen)
+        row.addSubview(row.leading!)
+        row.onClick = action
+        row.setAccessibilityElement(true)
+        row.setAccessibilityRole(.button)
+        row.setAccessibilityLabel(style.name)
         return row
     }
 
@@ -353,9 +366,11 @@ final class TrailingView: NSView {
     private var parts: [NSView] = []
     private static let gap: CGFloat = 8
 
-    init(value: String?, check: Bool, theme: ColorTheme? = nil) {
+    init(value: String?, check: Bool, theme: ColorTheme? = nil, wallpaper: Wallpaper? = nil, loading: LoadingScreen? = nil) {
         super.init(frame: .zero)
         if let theme { parts.append(ThemePairView(theme)) }
+        if let wallpaper { parts.append(WallpaperThumbView(wallpaper)) }
+        if let loading { parts.append(LoadingThumb(loading, chosen: true, size: NSSize(width: 34, height: 22))) }
         if let value {
             let l = NSTextField(labelWithString: value)
             l.font = .systemFont(ofSize: 13)
@@ -397,7 +412,7 @@ final class TrailingView: NSView {
         let h = parts.map(\.frame.height).max() ?? 0
         var x: CGFloat = 0
         for (i, p) in parts.enumerated() {
-            if i > 0 { x += parts[i - 1] is NSTextField || parts[i - 1] is ThemePairView ? Self.gap : 4 }
+            if i > 0 { x += parts[i - 1] is NSTextField || parts[i - 1] is ThemePairView || parts[i - 1] is WallpaperThumbView || parts[i - 1] is LoadingThumb ? Self.gap : 4 }
             p.frame.origin = NSPoint(x: x, y: ((h - p.frame.height) / 2).rounded())
             addSubview(p)
             x += p.frame.width

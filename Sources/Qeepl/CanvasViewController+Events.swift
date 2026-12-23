@@ -63,6 +63,7 @@ extension CanvasViewController {
                         self.selectWindow(cw, extendingSelection: extend)
                         window.makeFirstResponder(self.worldView)
                         if extend { return nil }
+                        self.plainPress(on: cw, header: sawTitlebar)
                         return event
                     }
                     // Reserve modifiers on chrome; inside content they remain
@@ -88,6 +89,7 @@ extension CanvasViewController {
                         window.makeFirstResponder(self.worldView)
                         return nil
                     }
+                    if event.type == .leftMouseDown, flags.isEmpty { self.plainPress(on: cw, header: sawTitlebar) }
                     self.activateWindow(cw, raise: true, focus: event.type == .leftMouseDown)
                     break
                 }
@@ -104,6 +106,7 @@ extension CanvasViewController {
         // the pointer. Cmd+scroll zooms toward the pointer.
         let wheel = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
             guard let self, event.window === self.view.window else { return event }
+            RestWork.note(event)
             if self.notificationHistory.routeScroll(event) { return nil }
             // The What's New panel scrolls itself, not the canvas (0.4.124).
             if self.whatsNewPanel.routeScroll(event) { return nil }
@@ -161,8 +164,9 @@ extension CanvasViewController {
         // terminal, a note or a browser must stay typing.
         // ⌘A and Shift+arrows in Claude's box: its selection is Qeepl's own.
         let boxKeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.view.window,
-                  let term = self.view.window?.firstResponder as? PaneTerminalView,
+            guard let self, event.window === self.view.window else { return event }
+            if self.escapeDrag(event) { return nil }
+            guard let term = self.view.window?.firstResponder as? PaneTerminalView,
                   let selection = term.inputSelection else { return event }
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
             let paste = InputSelection.isKey(event, "v", keyCode: 9)
@@ -264,10 +268,8 @@ extension CanvasViewController {
             (self.spaceDragging ? NSCursor.closedHand : NSCursor.openHand).set()
             return nil
         }
-        // Pinch zooms the canvas from anywhere (Figma-style). Left to the
-        // responder chain, the gesture dies inside WKWebView (even with
-        // allowsMagnification off), so pinching over a full-viewport browser
-        // window looked broken. Same for the two-finger double-tap.
+        // Pinch zooms the canvas from anywhere (Figma-style), over any
+        // window's content. Same for the two-finger double-tap.
         let pinch = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .smartMagnify]) { [weak self] event in
             guard let self else { return event }
             return self.routePinch(event) ? nil : event
@@ -290,6 +292,7 @@ extension CanvasViewController {
 
     @discardableResult
     func routePinch(_ event: NSEvent) -> Bool {
+        let stallMark = StallWatch.begin("pinch"); defer { StallWatch.end(stallMark) }
         let now = ProcessInfo.processInfo.systemUptime
         guard let window = view.window else {
             logZoom("no-canvas-window", event: event, now: now)
@@ -302,6 +305,8 @@ extension CanvasViewController {
         let newGesture = event.phase.contains(.began) || event.phase.contains(.mayBegin)
             || now - lastPinchEventAt > 0.5
         lastPinchEventAt = now
+        StallWatch.gestureAt = now
+        RestWork.note(event)
         if newGesture { logZoom("received", event: event, now: now) }
         if event.timestamp > 0, now - event.timestamp > 0.1 {
             logZoom("delayed-input", event: event, now: now)
@@ -421,6 +426,9 @@ extension CanvasViewController {
               let command = CanvasShortcut.resolve(keyCode: event.keyCode,
                   modifiers: event.modifierFlags, onCanvas: window.firstResponder is WorldView)
         else { return false }
+        // A task just closed on a note's board comes back, unless the canvas changed since.
+        if command == .undo, let pane = (window.firstResponder as? NoteBoardView)?.pane,
+           pane.closedTaskAt > lastStepAt, pane.undoCloseTask() { return true }
         // Text being edited (a note, canvas text, a field) keeps its own ⌘Z.
         if command == .undo || command == .redo,
            let text = window.firstResponder as? NSTextView, text.isEditable { return false }
@@ -430,7 +438,7 @@ extension CanvasViewController {
             if command == .undo || command == .redo { return false }
         }
         let onCanvas = window.firstResponder is WorldView
-        // Keyboard focus may move within WebKit or a native field without a
+        // Keyboard focus may move within a native field without a
         // mouseDown on the wrapper. Close/cycle must still use its real owner.
         if let focused = canvasWindow(containing: window.firstResponder), focused !== activeWindow {
             activateWindow(focused, raise: false, focus: false)

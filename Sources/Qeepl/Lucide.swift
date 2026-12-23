@@ -60,6 +60,9 @@ enum Lucide {
         case "grip-vertical":
             return [p("g", c, [.circle(9, 12, 1), .circle(9, 5, 1), .circle(9, 19, 1),
                                .circle(15, 12, 1), .circle(15, 5, 1), .circle(15, 19, 1)])]
+        case "image-plus":
+            return [p("frame", c, [.path("M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5"), .path("m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"), .circle(9, 9, 2)]),
+                    p("plus", CGPoint(x: 19, y: 5), [.path("M16 5h6"), .path("M19 2v6")])]
         case "search": return [p("s", c, [.path("m21 21-4.34-4.34"), .circle(11, 11, 8)])]
         case "folder":
             var open = p("open", c, [.path("m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2")])
@@ -75,7 +78,7 @@ enum Lucide {
         case "copy": return [p("f", c, [.rect(8, 8, 14, 14, 2)]),
                              p("b", c, [.path("M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2")])]
         case "reply":
-            return [p("a", c, [.path("M20 18v-2a4 4 0 0 0-4-4H4"), .path("m9 17-5-5 5-5")])]
+            return [p("stem", c, [.path("M20 18v-2a4 4 0 0 0-4-4H4")]), p("head", c, [.path("m9 17-5-5 5-5")])]
         case "clipboard-paste":
             return [p("still", c, [.path("M16 4h2a2 2 0 0 1 2 2v1.344"), .path("M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 1.793-1.113")]),
                     p("clip", c, [.rect(8, 2, 8, 4, 1)]),
@@ -136,18 +139,38 @@ enum Lucide {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
             guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
             ctx.scaleBy(x: rect.width / 24, y: rect.height / 24)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setStrokeColor((color ?? Palette.shade).cgColor)
-            for part in parts where !part.hidden {
-                ctx.setLineWidth(part.lineWidth ?? lineWidth)
-                ctx.addPath(cgPath(part.shapes))
-                ctx.strokePath()
-            }
+            stroke(parts, lineWidth: lineWidth, color: color ?? Palette.shade, in: ctx)
             return true
         }
         image.isTemplate = color == nil
         return image
+    }
+
+    private static func stroke(_ parts: [Part], lineWidth: CGFloat, color: NSColor, in ctx: CGContext) {
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.setStrokeColor(color.cgColor)
+        for part in parts where !part.hidden {
+            ctx.setLineWidth(part.lineWidth ?? lineWidth)
+            ctx.addPath(cgPath(part.shapes))
+            ctx.strokePath()
+        }
+    }
+
+    /// The icon as lines, for a view's own `draw` on the canvas. An image
+    /// drawn there becomes pixels at the zoom of that moment: drawn while the
+    /// canvas was far out, the cross of a red task stayed a smear after the
+    /// zoom back in, until something redrew the card (0.4.450). Lines are
+    /// made sharp again at every zoom, as text is.
+    static func draw(_ name: String, in rect: NSRect, lineWidth: CGFloat = 2, color: NSColor) {
+        guard let parts = parts(name), let here = NSGraphicsContext.current else { return }
+        let ctx = here.cgContext
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        // The icon's own y goes down.
+        ctx.translateBy(x: rect.minX, y: here.isFlipped ? rect.minY : rect.maxY)
+        ctx.scaleBy(x: rect.width / 24, y: (here.isFlipped ? 1 : -1) * rect.height / 24)
+        stroke(parts, lineWidth: lineWidth, color: color, in: ctx)
     }
 
     static func cgPath(_ shapes: [Shape]) -> CGPath {
@@ -431,6 +454,9 @@ enum LucideMotion {
             run(p("c"), T, [(0, ty(0, sy: 1), out), (0.4, ty(d, sy: 0.82), io), (1, ty(0, sy: 1), lin)], ms: 380)
         case "plus":
             run(p("p"), T, [(0, s(1), out), (0.45, s(1.2), io), (0.78, s(0.97), io), (1, s(1), lin)], ms: 340)
+        case "image-plus":
+            // The plus arrives beside the picture.
+            run(p("plus"), T, [(0, s(1), out), (0.45, s(1.3), io), (0.78, s(0.96), io), (1, s(1), lin)], ms: 360)
         case "minus":
             run(p("m"), T, [(0, s(1), out), (0.45, s(0.74), io), (0.78, s(1.03), io), (1, s(1), lin)], ms: 340)
         case "search":
@@ -451,6 +477,10 @@ enum LucideMotion {
             // Time runs back: the arrow swings back and returns, the hands go round once backwards.
             run(p("ring"), T, [(0, r(0), out), (0.4, r(-38), io), (1, r(0), lin)], ms: 640)
             run(p("hands"), T, [(0, r(0), inn), (0.25, r(-90), lin), (0.5, r(-180), lin), (0.75, r(-270), out), (1, r(-360), lin)], ms: 640)
+        case "reply":
+            // The arrow goes back to the words replied to and returns (17.12: it stood still).
+            run(p("head"), T, [(0, t(), out), (0.4, t(-2.6), io), (0.74, t(0.5), io), (1, t(), lin)], ms: 440)
+            run(p("stem"), T, [(0, t(), out), (0.4, t(-1.1), io), (0.74, t(0.2), io), (1, t(), lin)], ms: 440)
         case "copy":
             run(p("f"), T, [(0, t(), out), (0.4, t(1.5, 1.5), io), (1, t(), lin)], ms: 380)
             run(p("b"), T, [(0, t(), out), (0.4, t(-1.2, -1.2), io), (1, t(), lin)], ms: 380)

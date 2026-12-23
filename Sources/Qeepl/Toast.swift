@@ -1,8 +1,7 @@
 import AppKit
 import QuartzCore
 
-/// What a toast tells: it picks the icon, the light under the bar and the
-/// colour of its button.
+/// What a toast tells: it picks the icon and the light under the bar.
 enum ToastKind: String {
     case info, success, progress, action, error
 
@@ -16,22 +15,41 @@ enum ToastKind: String {
         }
     }
 
+    /// The bar's own colour (0.4.499): pale, so the dark words read on it.
+    var fill: NSColor {
+        switch self {
+        case .success: Palette.toastSuccess
+        case .error: Palette.toastError
+        case .info: Palette.toastInfo
+        case .progress: Palette.toastProgress
+        case .action: Palette.action(light: false).blended(withFraction: 0.5, of: Palette.ink) ?? Palette.action(light: false)
+        }
+    }
+
     /// The light from the bottom edge; a white one is quieter.
     var glowAlpha: CGFloat { self == .progress ? 0.16 : 0.34 }
+}
+
+/// A glyph of its own instead of the kind's: docking says it with the
+/// link of the dock button.
+enum ToastGlyph {
+    case link, unlink
 }
 
 /// A button on the right of the bar; it runs and the toast goes.
 struct ToastButton {
     let title: String
-    var quiet = false
     let action: () -> Void
 }
 
-/// Status and notices at the bottom of the canvas (0.4.341): a glass bar in
-/// the middle and, under it, light of the toast's colour rising from the
-/// screen edge. The words float up one by one, a progress fills the whole
-/// bar. One at a time: a new toast takes the bar over, a progress that moves
-/// on only moves its fill. A nil duration keeps it until replaced.
+/// Status and notices at the bottom of the canvas (0.4.341): a bar in the
+/// middle and, under it, light of the toast's colour rising from the screen
+/// edge. Since 0.4.499 the bar is a capsule of square pixels in the kind's
+/// pale colour with dark words (Kostya chose P1 on the restore board): the
+/// pixels rise out of the light and close up, and fall back into it when the
+/// toast goes. A progress fills the whole bar. One at a time: a new toast
+/// takes the bar over, a progress that moves on only moves its fill. A nil
+/// duration keeps it until replaced.
 final class Toast {
     static let shared = Toast()
 
@@ -46,25 +64,26 @@ final class Toast {
     private var hideTimer: Timer?
     private var hideAfter: TimeInterval?
     private(set) var isLeaving = false
+    private var leaves = 0
     private(set) var text: String?
     private(set) var kind: ToastKind = .info
 
     static let bottomGap: CGFloat = 26
     static let sideGap: CGFloat = 16
-    static let minWidth: CGFloat = 360
-    static let maxWidth: CGFloat = 760
+    static let maxWidth: CGFloat = 460
 
     func attach(to view: NSView) { host = view }
 
     var isShown: Bool { bar.map { !$0.isHidden } ?? false && !isLeaving }
 
     func show(_ text: String, kind: ToastKind = .info, duration: TimeInterval? = 3.5,
-              progress: Double? = nil, button: ToastButton? = nil) {
+              progress: Double? = nil, button: ToastButton? = nil, glyph: ToastGlyph? = nil) {
         guard let host else { return }
         let wasShown = isShown
-        // A progress that moves on keeps its words where they are.
-        let movesOn = wasShown && kind == .progress && self.kind == .progress && self.text == text
-            && button == nil && bar?.hasButton == false
+        // A progress that moves on keeps its words and its button (a copy's
+        // Cancel) where they are.
+        let sameButton = button.map { bar?.pill?.title == $0.title } ?? (bar?.hasButton == false)
+        let movesOn = wasShown && kind == .progress && self.kind == .progress && self.text == text && sameButton
         self.text = text
         self.kind = kind
         let bar = self.bar ?? makeBar()
@@ -75,22 +94,29 @@ final class Toast {
             host.addSubview(bar, positioned: .above, relativeTo: nil)
         }
         if isLeaving { stopLeaving() }
+        let pressed = button.map { b in
+            { [weak self] in
+                b.action()
+                self?.hide()
+            }
+        }
         if movesOn {
+            if let pressed { bar.pill?.onClick = pressed }
             bar.setProgress(progress, animated: true)
+            // The first share brings the percent, which needs its room.
+            if bar.frame.width < bar.fittingWidth - 1 { resize(bar) }
         } else {
             let (title, detail) = Self.split(text)
-            // A long text is cut to the bar; all of it is under the pointer.
-            bar.toolTip = text
+            // No tooltip: it only repeated the toast (0.4.486).
+            bar.toolTip = nil
             let room = place(bar, width: nil)
-            bar.fill(title: title, detail: detail, kind: kind, progress: progress,
-                     button: button.map { b in
-                         ToastButton(title: b.title, quiet: b.quiet) { [weak self] in
-                             b.action()
-                             self?.hide()
-                         }
-                     }, maxWidth: room)
-            place(bar, width: bar.fittingWidth)
-            bar.layoutSubtreeIfNeeded()
+            bar.fill(title: title, detail: detail, kind: kind, glyph: glyph, progress: progress,
+                     button: button.flatMap { b in pressed.map { ToastButton(title: b.title, action: $0) } },
+                     maxWidth: room)
+            if wasShown { resize(bar) } else {
+                place(bar, width: bar.fittingWidth)
+                bar.layoutSubtreeIfNeeded()
+            }
             glow.show(kind: kind, under: bar.frame, in: host, animated: wasShown)
             if wasShown { bar.animateWords() } else { enter(bar, glow) }
         }
@@ -105,33 +131,32 @@ final class Toast {
         hideTimer = nil
         guard let bar, let glow, !bar.isHidden, !isLeaving else { return }
         isLeaving = true
-        let down = host?.isFlipped == true ? 1.0 : -1.0
-        let reduced = AskDeckView.reducedMotion
-        CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak self] in
-            guard let self, self.isLeaving else { return }
+        leaves += 1
+        let leave = leaves
+        let finish = { [weak self] in
+            guard let self, self.isLeaving, self.leaves == leave else { return }
             self.isLeaving = false
             bar.isHidden = true
             glow.isHidden = true
             bar.layer?.removeAllAnimations()
+            bar.settle()
             glow.layer?.removeAllAnimations()
             self.text = nil
         }
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 1
-        fade.toValue = 0
-        fade.duration = 0.3
-        fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        Self.hold(fade)
-        bar.layer?.add(fade, forKey: "leaveFade")
-        if !reduced {
-            let move = CABasicAnimation(keyPath: "transform")
-            move.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
-            move.toValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0, 30 * down, 0))
-            move.duration = 0.4
-            move.timingFunction = CAMediaTimingFunction(controlPoints: 0.5, 0, 0.75, 0)
-            Self.hold(move)
-            bar.layer?.add(move, forKey: "leaveMove")
+        CATransaction.begin()
+        if AskDeckView.reducedMotion {
+            CATransaction.setCompletionBlock(finish)
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 1
+            fade.toValue = 0
+            fade.duration = 0.3
+            fade.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            Self.hold(fade)
+            bar.layer?.add(fade, forKey: "leaveFade")
+        } else {
+            // The pixels fall back into the light.
+            bar.fall()
+            DispatchQueue.main.asyncAfter(deadline: .now() + ToastBar.fallTime, execute: finish)
         }
         let dim = CABasicAnimation(keyPath: "opacity")
         dim.fromValue = 1
@@ -182,9 +207,13 @@ final class Toast {
         return glow
     }
 
+    /// Every toast stays this much longer than it asks (0.4.486: they went
+    /// before they were read).
+    static let extraTime: TimeInterval = 2
+
     private func startTimer(_ after: TimeInterval) {
         hideTimer?.invalidate()
-        hideTimer = Timer.scheduledTimer(withTimeInterval: after, repeats: false) { [weak self] _ in
+        hideTimer = Timer.scheduledTimer(withTimeInterval: after + Self.extraTime, repeats: false) { [weak self] _ in
             self?.hide()
         }
     }
@@ -204,7 +233,8 @@ final class Toast {
         }
         let room = max(240, min(Self.maxWidth, right - left))
         guard let width else { return room }
-        let w = min(room, max(Self.minWidth, width))
+        // As wide as its words: one short word in a bar of 360 pt looked lost.
+        let w = min(room, width)
         var x = b.midX - w / 2
         if x < left || x + w > right { x = max(left, min(right - w, (left + right) / 2 - w / 2)) }
         bar.frame = NSRect(x: round(x), y: round(y), width: round(w), height: ToastBar.height)
@@ -212,31 +242,34 @@ final class Toast {
         return room
     }
 
+    /// A shown bar takes the width of its new words, its sides moving there.
+    private func resize(_ bar: ToastBar) {
+        let old = bar.frame
+        place(bar, width: bar.fittingWidth)
+        bar.layoutSubtreeIfNeeded()
+        bar.stretch(from: old.offsetBy(dx: -bar.frame.minX, dy: -bar.frame.minY))
+    }
+
     private func enter(_ bar: ToastBar, _ glow: ToastGlowView) {
         bar.isHidden = false
         glow.isHidden = false
         bar.layer?.removeAllAnimations()
-        let fade = CABasicAnimation(keyPath: "opacity")
-        fade.fromValue = 0
-        fade.toValue = 1
-        fade.duration = 0.3
-        bar.layer?.add(fade, forKey: "enterFade")
-        if !AskDeckView.reducedMotion {
-            let down = host?.isFlipped == true ? 1.0 : -1.0
-            let spring = CASpringAnimation(keyPath: "transform")
-            spring.fromValue = NSValue(caTransform3D: CATransform3DMakeTranslation(0, 24 * down, 0))
-            spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-            spring.mass = 1
-            spring.stiffness = 260
-            spring.damping = 19
-            spring.duration = spring.settlingDuration
-            bar.layer?.add(spring, forKey: "enterMove")
+        if AskDeckView.reducedMotion {
+            bar.settle()
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.3
+            bar.layer?.add(fade, forKey: "enterFade")
+        } else {
+            bar.rise()
+            bar.animateWords(after: ToastBar.wordsAfterRise)
         }
-        bar.animateWords()
     }
 
     private func stopLeaving() {
         isLeaving = false
+        bar?.settle()
         bar?.layer?.removeAllAnimations()
         glow?.layer?.removeAllAnimations()
         bar?.isHidden = true
@@ -252,8 +285,13 @@ final class Toast {
 // MARK: - The bar
 
 final class ToastBar: NSView {
-    static let height: CGFloat = 54
-    static let radius: CGFloat = 18
+    static let height: CGFloat = 48
+    /// The side of a pixel: the bar is eight of them high.
+    static let pixel: CGFloat = 6
+    /// From the toast's going to the last pixel gone.
+    static let fallTime: TimeInterval = 0.8
+    /// The words come once most pixels have landed.
+    static let wordsAfterRise: CFTimeInterval = 0.42
 
     var onHover: ((Bool) -> Void)?
     private(set) var isHovered = false
@@ -261,17 +299,43 @@ final class ToastBar: NSView {
     private(set) var progress: Double?
     var hasButton: Bool { pill != nil }
 
+    /// Words, icon, percent and button.
     private let clip = NSView()
-    private let glass = NSVisualEffectView()
-    private let tint = NSView()
-    private let fill = CAGradientLayer()
+    /// The shape and its pixels, under the words.
+    private let back = ToastPassView()
+    /// The capsule at rest: rows of pixels, the round ends in steps.
+    let body = CAShapeLayer()
+    /// The pixels while the bar comes and goes.
+    let pixels = CALayer()
+    private let progressHost = CALayer()
+    private let progressMask = CAShapeLayer()
+    private let fill = CALayer()
     private let edge = CALayer()
-    private let rim = ToastRim()
     let icon = ToastIcon()
     private(set) var words: [DrawnLabel] = []
     private let percent = DrawnLabel()
     private(set) var pill: ToastPill?
     private var wordsWidth: CGFloat = 0
+    private var motion = 0
+    /// From the last letter to the edge of a bar without a button.
+    static let tail: CGFloat = 20
+    /// From the icon's box to the words: the tick's own margin makes the
+    /// rest (23.12: at 12 the words stood away from the tick).
+    static let iconGap: CGFloat = 4
+
+    /// Where a label's text sits from its top: the line the text system
+    /// draws, half a point under the font's ascender for the system font.
+    static func baselineOffset(_ font: NSFont) -> CGFloat {
+        if let known = baselineOffsets[font] { return known }
+        let offset = NSLayoutManager().defaultBaselineOffset(for: font)
+        baselineOffsets[font] = offset
+        return offset
+    }
+    private static var baselineOffsets: [NSFont: CGFloat] = [:]
+    /// From the button to the edge: two pixels, clear of the stepped end.
+    static let pillMargin: CGFloat = 12
+    /// Room for "100%" from the start: the bar keeps its width while the share grows.
+    private static let percentRoom = 10 + ceil(("100%" as NSString).size(withAttributes: [.font: titleFont]).width) + 4
 
     static let titleFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
     static let detailFont = NSFont.systemFont(ofSize: 14.5, weight: .regular)
@@ -280,49 +344,27 @@ final class ToastBar: NSView {
         super.init(frame: frame)
         wantsLayer = true
         layer?.shadowColor = Palette.shade.cgColor
-        layer?.shadowOpacity = 0.6
-        layer?.shadowRadius = 30
-        layer?.shadowOffset = NSSize(width: 0, height: -24)
+        layer?.shadowOpacity = 0.45
+        layer?.shadowRadius = 22
+        layer?.shadowOffset = NSSize(width: 0, height: -14)
+
+        back.wantsLayer = true
+        addSubview(back)
+        for l in [body, progressHost, pixels] { back.layer?.addSublayer(l) }
+        progressHost.mask = progressMask
+        fill.backgroundColor = Palette.shade.withAlphaComponent(0.1).cgColor
+        fill.isHidden = true
+        // The front of the fill: dark enough to read as moving, soft enough
+        // not to cut the words it passes.
+        edge.backgroundColor = Palette.shade.withAlphaComponent(0.32).cgColor
+        fill.addSublayer(edge)
+        progressHost.addSublayer(fill)
 
         clip.wantsLayer = true
-        clip.layer?.cornerRadius = Self.radius
-        clip.layer?.cornerCurve = .continuous
-        clip.layer?.masksToBounds = true
         addSubview(clip)
-
-        glass.material = .hudWindow
-        glass.blendingMode = .withinWindow
-        glass.state = .active
-        glass.appearance = NSAppearance(named: .darkAqua)
-        clip.addSubview(glass)
-
-        tint.wantsLayer = true
-        tint.layer?.backgroundColor = Palette.neutral(0x1E1E20, alpha: 0.72).cgColor
-        clip.addSubview(tint)
-
-        fill.colors = [Palette.gray(1, alpha: 0.04).cgColor, Palette.gray(1, alpha: 0.13).cgColor]
-        fill.startPoint = CGPoint(x: 0, y: 0.5)
-        fill.endPoint = CGPoint(x: 1, y: 0.5)
-        fill.isHidden = true
-        // The front of the fill: bright enough to read as moving, soft
-        // enough not to cut the words it passes.
-        edge.backgroundColor = Palette.gray(1, alpha: 0.55).cgColor
-        edge.shadowColor = Palette.ink.cgColor
-        edge.shadowOpacity = 0.5
-        edge.shadowRadius = 5
-        edge.shadowOffset = .zero
-        fill.addSublayer(edge)
-        tint.layer?.addSublayer(fill)
-
-        rim.wantsLayer = true
-        rim.layer?.cornerRadius = Self.radius
-        rim.layer?.cornerCurve = .continuous
-        rim.layer?.borderWidth = 1
-        addSubview(rim)
-
         clip.addSubview(icon)
         percent.font = .systemFont(ofSize: 15, weight: .semibold)
-        percent.textColor = Palette.ink
+        percent.textColor = Palette.onAccent
         percent.isHidden = true
         clip.addSubview(percent)
 
@@ -348,19 +390,188 @@ final class ToastBar: NSView {
         onHover?(false)
     }
 
+    // MARK: Shape
+
+    /// How far each row of pixels stands in from the sides, bottom row
+    /// first: the round ends of a capsule drawn in steps.
+    static let insets: [CGFloat] = {
+        let u = pixel, r = height / 2
+        return (0..<Int(height / u)).map { row in
+            let dy = abs(CGFloat(row) * u + u / 2 - r)
+            var c = 0
+            while c < Int(r / u) {
+                let dx = r - (CGFloat(c) * u + u / 2)
+                if dx * dx + dy * dy <= r * r { break }
+                c += 1
+            }
+            return CGFloat(c) * u
+        }
+    }()
+
+    /// The capsule in `rect`: one rectangle a row, always as many, so a
+    /// bar that changes its width can move between two of them.
+    static func shape(_ rect: NSRect) -> CGPath {
+        let path = CGMutablePath()
+        for (row, inset) in insets.enumerated() {
+            path.addRect(CGRect(x: rect.minX + inset, y: rect.minY + CGFloat(row) * pixel,
+                                width: max(0, rect.width - 2 * inset), height: pixel))
+        }
+        return path
+    }
+
+    /// The pixels of a bar `width` wide: whole ones from both ends, the
+    /// middle column that is left over narrower.
+    static func cells(width w: CGFloat) -> [CGRect] {
+        let u = pixel, cap = height / 2
+        var columns: [(x: CGFloat, w: CGFloat)] = []
+        var x: CGFloat = 0
+        while x + u <= cap + 0.01 { columns.append((x, u)); x += u }
+        while x < w - cap - 0.01 { let cw = min(u, w - cap - x); columns.append((x, cw)); x += cw }
+        x = max(x, w - cap)
+        while x + u <= w + 0.01 { columns.append((x, u)); x += u }
+        var out: [CGRect] = []
+        for (row, inset) in insets.enumerated() {
+            for c in columns where c.x >= inset - 0.01 && c.x + c.w <= w - inset + 0.01 {
+                out.append(CGRect(x: c.x, y: CGFloat(row) * u, width: c.w, height: u))
+            }
+        }
+        return out
+    }
+
+    /// The pixels rise out of the light below, the gaps between them close
+    /// and their colour settles from a lighter one: then they are the shape.
+    func rise() {
+        motion += 1
+        let mine = motion
+        let base = kind.fill
+        let lit = (base.blended(withFraction: 0.55, of: Palette.ink) ?? base).cgColor
+        let u = Self.pixel, h = bounds.height
+        let now = CACurrentMediaTime()
+        let out = CAMediaTimingFunction(controlPoints: 0.215, 0.61, 0.355, 1)
+        var last: CFTimeInterval = 0
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        // The shape goes at once (23.12: hidden outside this transaction it
+        // faded for a quarter second, so the whole toast showed and went out
+        // before its pixels rose).
+        clearPixels()
+        clip.layer?.removeAnimation(forKey: "wordsGo")
+        layer?.removeAnimation(forKey: "shadowGo")
+        body.removeAnimation(forKey: "transition")
+        body.isHidden = true
+        for r in Self.cells(width: bounds.width) {
+            let cell = CALayer()
+            cell.backgroundColor = base.cgColor
+            cell.frame = r
+            pixels.addSublayer(cell)
+            let at = now + Double.random(in: 0..<0.28) + Double(r.midY / max(h, 1)) * 0.1
+            let move = CABasicAnimation(keyPath: "position.y")
+            move.fromValue = r.midY - 24
+            let show = CABasicAnimation(keyPath: "opacity")
+            show.fromValue = 0
+            for a in [move, show] {
+                a.beginTime = at
+                a.duration = 0.3
+                a.timingFunction = out
+                a.fillMode = .backwards
+            }
+            let colour = CABasicAnimation(keyPath: "backgroundColor")
+            colour.fromValue = lit
+            let close = CABasicAnimation(keyPath: "bounds.size")
+            close.fromValue = NSValue(size: NSSize(width: max(0, r.width - 1.2), height: u - 1.2))
+            for a in [colour, close] {
+                a.beginTime = at + 0.28
+                a.duration = 0.25
+                a.fillMode = .backwards
+            }
+            for (key, a) in [("move", move), ("show", show), ("colour", colour), ("close", close)] { cell.add(a, forKey: key) }
+            last = max(last, at - now + 0.53)
+        }
+        let shadow = CABasicAnimation(keyPath: "shadowOpacity")
+        shadow.fromValue = 0
+        shadow.duration = 0.7
+        shadow.beginTime = now + 0.2
+        shadow.fillMode = .backwards
+        layer?.add(shadow, forKey: "riseShadow")
+        CATransaction.commit()
+        DispatchQueue.main.asyncAfter(deadline: .now() + last + 0.02) { [weak self] in
+            guard let self, self.motion == mine else { return }
+            self.settle()
+        }
+    }
+
+    /// The bar goes: words first, then the pixels drop away into the light
+    /// one by one.
+    func fall() {
+        motion += 1
+        clearPixels()
+        let now = CACurrentMediaTime()
+        let into = CAMediaTimingFunction(controlPoints: 0.55, 0.055, 0.675, 0.19)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        body.isHidden = true
+        for r in Self.cells(width: bounds.width) {
+            let cell = CALayer()
+            cell.backgroundColor = kind.fill.cgColor
+            cell.frame = r.insetBy(dx: 0.6, dy: 0.6)
+            pixels.addSublayer(cell)
+            let at = now + Double.random(in: 0..<0.3)
+            let drop = CABasicAnimation(keyPath: "position.y")
+            drop.toValue = r.midY - 46
+            let gone = CABasicAnimation(keyPath: "opacity")
+            gone.toValue = 0
+            for a in [drop, gone] {
+                a.beginTime = at
+                a.duration = 0.45
+                a.timingFunction = into
+                a.fillMode = .both
+                a.isRemovedOnCompletion = false
+            }
+            cell.add(drop, forKey: "drop")
+            cell.add(gone, forKey: "gone")
+        }
+        for (target, key) in [(clip.layer, "wordsGo"), (layer, "shadowGo")] {
+            let fade = CABasicAnimation(keyPath: key == "wordsGo" ? "opacity" : "shadowOpacity")
+            fade.toValue = 0
+            fade.duration = key == "wordsGo" ? 0.15 : 0.3
+            fade.fillMode = .forwards
+            fade.isRemovedOnCompletion = false
+            target?.add(fade, forKey: key)
+        }
+        CATransaction.commit()
+    }
+
+    /// The bar at rest: the shape, no pixels, words and shadow in place.
+    func settle() {
+        motion += 1
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        clearPixels()
+        body.isHidden = false
+        clip.layer?.removeAnimation(forKey: "wordsGo")
+        layer?.removeAnimation(forKey: "shadowGo")
+        CATransaction.commit()
+    }
+
+    private func clearPixels() {
+        pixels.sublayers?.forEach { $0.removeFromSuperlayer() }
+    }
+
     /// Words, icon, percent and button for one toast; `maxWidth` is the most
     /// the bar may take, the words are cut to fit it.
-    func fill(title: String, detail: String?, kind: ToastKind, progress: Double?,
+    func fill(title: String, detail: String?, kind: ToastKind, glyph: ToastGlyph? = nil, progress: Double?,
               button: ToastButton?, maxWidth: CGFloat) {
+        // New words over pixels still on their way up: the shape takes over
+        // and stretches to them.
+        if !(pixels.sublayers ?? []).isEmpty { settle() }
         self.kind = kind
-        let c = kind.color
-        rim.layer?.borderColor = (c.blended(withFraction: 0.55, of: Palette.ink) ?? c).withAlphaComponent(0.3).cgColor
-        icon.show(kind, progress: progress)
+        body.fillColor = kind.fill.cgColor
+        icon.show(kind, progress: progress, glyph: glyph)
 
         pill?.removeFromSuperview()
         pill = nil
         if let button {
-            let p = ToastPill(title: button.title, color: c, quiet: button.quiet)
+            let p = ToastPill(title: button.title)
             p.onClick = button.action
             clip.addSubview(p)
             pill = p
@@ -371,8 +582,8 @@ final class ToastBar: NSView {
 
         words.forEach { $0.removeFromSuperview() }
         words = []
-        let fixed = 16 + 24 + 12 + (percent.isHidden ? 0 : 10 + percent.intrinsicContentSize.width)
-            + (pill.map { 14 + $0.frame.width + 10 } ?? 18)
+        let fixed = 16 + 24 + Self.iconGap + (percent.isHidden ? 0 : Self.percentRoom)
+            + (pill.map { 14 + $0.frame.width + Self.pillMargin } ?? Self.tail)
         var room = maxWidth - fixed
         var pieces: [(String, Bool)] = title.split(separator: " ").map { (String($0), true) }
         if let detail { pieces += detail.split(separator: " ").map { (String($0), false) } }
@@ -411,13 +622,27 @@ final class ToastBar: NSView {
     private static var gapKey: UInt8 = 0
 
     var fittingWidth: CGFloat {
-        16 + 24 + 12 + wordsWidth + (percent.isHidden ? 0 : 10 + percent.intrinsicContentSize.width)
-            + (pill.map { 14 + $0.frame.width + 10 } ?? 18)
+        ceil(16 + 24 + Self.iconGap + wordsWidth + (percent.isHidden ? 0 : Self.percentRoom)
+            + (pill.map { 14 + $0.frame.width + Self.pillMargin } ?? Self.tail))
+    }
+
+    /// The sides move from where they stood (`old`, in this view) to the
+    /// bar's own: only the shape moves, the bar is in its place at once.
+    func stretch(from old: NSRect) {
+        guard !AskDeckView.reducedMotion, abs(old.width - bounds.width) > 1 || abs(old.minX) > 1 else { return }
+        let from = Self.shape(NSRect(x: old.minX, y: 0, width: old.width, height: bounds.height))
+        for (target, key) in [(body as CALayer, "path"), (progressMask, "path"), (layer, "shadowPath")] {
+            let a = CABasicAnimation(keyPath: key)
+            a.fromValue = from
+            a.duration = 0.28
+            a.timingFunction = CAMediaTimingFunction(controlPoints: 0.2, 0.9, 0.3, 1)
+            target?.add(a, forKey: "stretch-" + key)
+        }
     }
 
     func setProgress(_ p: Double?, animated: Bool) {
         progress = p
-        icon.show(kind, progress: p)
+        icon.show(kind, progress: p, glyph: icon.glyph)
         if let p {
             percent.stringValue = Self.percentText(p)
             percent.isHidden = false
@@ -441,47 +666,52 @@ final class ToastBar: NSView {
     override func layout() {
         super.layout()
         clip.frame = bounds
-        glass.frame = clip.bounds
-        tint.frame = clip.bounds
-        rim.frame = bounds
-        layer?.shadowPath = CGPath(roundedRect: bounds, cornerWidth: Self.radius, cornerHeight: Self.radius, transform: nil)
+        back.frame = bounds
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let shape = Self.shape(bounds)
+        body.frame = bounds
+        body.path = shape
+        pixels.frame = bounds
+        progressHost.frame = bounds
+        progressMask.frame = bounds
+        progressMask.path = shape
+        layer?.shadowPath = shape
+        progressLayout()
+        CATransaction.commit()
         let mid = bounds.midY
         icon.frame = NSRect(x: 16, y: round(mid - 12), width: 24, height: 24)
         // One baseline for the title and the quieter words after it, the
-        // title's letters in the middle of the bar.
-        let baseline = round(mid - (Self.titleFont.ascender + Self.titleFont.descender) / 2)
-        var x: CGFloat = 16 + 24 + 12 - 2
+        // title's capitals in the middle of the bar (23.12: centring the
+        // ascender and descender put "Copied" a point low).
+        let baseline = ((mid - Self.titleFont.capHeight / 2) * 2).rounded() / 2
+        var x: CGFloat = 16 + 24 + Self.iconGap - 2
         for label in words {
             let gap = objc_getAssociatedObject(label, &ToastBar.gapKey) as? CGFloat ?? 0
             let s = label.intrinsicContentSize
             x += gap
-            // One baseline for the title and the quieter words after it.
-            label.frame = NSRect(x: x, y: baseline - s.height + label.font.ascender, width: s.width, height: s.height)
+            label.frame = NSRect(x: x, y: baseline - s.height + Self.baselineOffset(label.font), width: s.width, height: s.height)
             x += s.width - 4
         }
         if !percent.isHidden {
             let s = percent.intrinsicContentSize
-            let right = pill.map { $0.frame.width + 10 + 14 } ?? 18
-            percent.frame = NSRect(x: bounds.width - right - s.width + 2, y: baseline - s.height + percent.font.ascender,
+            let right = pill.map { $0.frame.width + Self.pillMargin + 14 } ?? Self.tail
+            percent.frame = NSRect(x: bounds.width - right - s.width + 2, y: baseline - s.height + Self.baselineOffset(percent.font),
                                    width: s.width, height: s.height)
         }
         if let pill {
-            pill.setFrameOrigin(NSPoint(x: bounds.width - 10 - pill.frame.width, y: round(mid - pill.frame.height / 2)))
+            pill.setFrameOrigin(NSPoint(x: bounds.width - Self.pillMargin - pill.frame.width, y: round(mid - pill.frame.height / 2)))
         }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        progressLayout()
-        CATransaction.commit()
     }
 
-    /// The words float up one by one.
-    func animateWords() {
+    /// The words float up one by one, `after` from now.
+    func animateWords(after: CFTimeInterval = 0.12) {
         guard !AskDeckView.reducedMotion else { return }
         let down: CGFloat = superview?.isFlipped == true ? 1 : -1
         let now = CACurrentMediaTime()
-        for (i, label) in words.enumerated() {
+        for (i, label) in ([icon] + words).enumerated() {
             guard let layer = label.layer else { continue }
-            let start = now + 0.12 + 0.045 * Double(i)
+            let start = now + after + 0.045 * Double(i)
             let fade = CABasicAnimation(keyPath: "opacity")
             fade.fromValue = 0
             fade.toValue = 1
@@ -506,7 +736,7 @@ final class ToastBar: NSView {
     private static func word(_ s: String, title: Bool) -> DrawnLabel {
         let label = DrawnLabel()
         label.font = title ? titleFont : detailFont
-        label.textColor = title ? Palette.ink : Palette.gray(1, alpha: 0.6)
+        label.textColor = title ? Palette.onAccent : Palette.onAccent.withAlphaComponent(0.62)
         label.stringValue = s
         return label
     }
@@ -528,85 +758,79 @@ final class ToastBar: NSView {
     }
 }
 
-/// The bar's thin coloured ring: over everything and never in the way of
-/// a click (it lay over the button and took its presses).
-final class ToastRim: NSView {
+/// The bar's shape and pixels: under the words and never in the way of a
+/// click.
+final class ToastPassView: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
 // MARK: - Button
 
-/// The toast's button: the toast's colour, dark words, the hand over it.
-final class ToastPill: NSView {
-    var onClick: (() -> Void)?
-    private let label = DrawnLabel()
-    private let fillColor: NSColor
+/// The toast's button: the white pill of the update banner and of What's
+/// new (Костя 17.12: it was a grey or coloured box of its own, still under
+/// the pointer), lighter under it, greyer while pressed.
+final class ToastPill: BannerControl {
+    static let height: CGFloat = 34
+    private let label = NSTextField(labelWithString: "")
+    var title: String { label.stringValue }
 
-    init(title: String, color: NSColor, quiet: Bool) {
-        fillColor = quiet ? Palette.gray(1, alpha: 0.12) : color
+    init(title: String) {
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 11
+        translatesAutoresizingMaskIntoConstraints = true
+        layer?.cornerRadius = Self.height / 2
         layer?.cornerCurve = .continuous
-        layer?.backgroundColor = fillColor.cgColor
-        label.font = .systemFont(ofSize: 13.5, weight: .semibold)
-        label.textColor = quiet ? Palette.ink : Palette.onAccent
+        layer?.shadowColor = Palette.shade.cgColor
+        label.font = .systemFont(ofSize: 14, weight: .semibold)
+        label.textColor = Theme.accentText
         label.stringValue = title
         addSubview(label)
         let s = label.intrinsicContentSize
-        frame = NSRect(x: 0, y: 0, width: ceil(s.width - 4 + 32), height: 34)
-        label.frame = NSRect(x: 14, y: round((34 - s.height) / 2), width: s.width, height: s.height)
-        setAccessibilityRole(.button)
+        frame = NSRect(x: 0, y: 0, width: ceil(s.width) + 36, height: Self.height)
+        label.frame = NSRect(x: 18, y: round((Self.height - s.height) / 2), width: ceil(s.width) + 2, height: s.height)
         setAccessibilityLabel(title)
-        showsHandCursor()
+        restyle()
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-    override func resetCursorRects() { addHandCursorRect() }
+    /// A new toast's button can come right under the pointer.
+    override var litUnderStillPointer: Bool { true }
 
-    override func mouseDown(with event: NSEvent) { layer?.opacity = 0.75 }
-
-    override func mouseUp(with event: NSEvent) {
-        layer?.opacity = 1
-        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
-    }
-
-    override func accessibilityPerformPress() -> Bool {
-        onClick?()
-        return true
+    /// The banner pill's states; its shadow is kept inside the bar's 12 pt.
+    override func restyle() {
+        LightPill.restyle(layer, hovered: hovered, pressed: pressed, shadow: .init(opacity: 0.4, radius: 4, y: -2))
     }
 }
 
 // MARK: - Icon
 
-/// A filled circle of the toast's colour with a dark glyph cut into it; a
-/// progress is a ring that fills (or turns, while its share is unknown).
+/// A dark glyph drawn straight on the bar's pale colour (0.4.499; it was a
+/// disc of the kind's colour on dark glass); a progress is a ring that fills
+/// (or turns, while its share is unknown).
 final class ToastIcon: NSView {
-    private let disc = CAShapeLayer()
-    private let glyph = CAShapeLayer()
+    private let glyphLayer = CAShapeLayer()
     private let dot = CAShapeLayer()
     private let track = CAShapeLayer()
     private let arc = CAShapeLayer()
     private(set) var kind: ToastKind?
+    private(set) var glyph: ToastGlyph?
     private var shownProgress: Double?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        for l in [disc, glyph, dot, track, arc] { layer?.addSublayer(l) }
-        glyph.fillColor = nil
-        glyph.strokeColor = Palette.onAccent.cgColor
-        glyph.lineWidth = 2.6
-        glyph.lineCap = .round
-        glyph.lineJoin = .round
+        for l in [glyphLayer, dot, track, arc] { layer?.addSublayer(l) }
+        glyphLayer.fillColor = nil
+        glyphLayer.strokeColor = Palette.onAccent.cgColor
+        glyphLayer.lineCap = .round
+        glyphLayer.lineJoin = .round
         dot.fillColor = Palette.onAccent.cgColor
         track.fillColor = nil
-        track.strokeColor = Palette.gray(1, alpha: 0.18).cgColor
-        track.lineWidth = 2.6
+        track.strokeColor = Palette.onAccent.withAlphaComponent(0.18).cgColor
+        track.lineWidth = 2.4
         arc.fillColor = nil
-        arc.lineWidth = 2.6
+        arc.strokeColor = Palette.onAccent.cgColor
+        arc.lineWidth = 2.4
         arc.lineCap = .round
     }
 
@@ -614,32 +838,32 @@ final class ToastIcon: NSView {
 
     override var isFlipped: Bool { false }
 
-    func show(_ kind: ToastKind, progress: Double?) {
+    func show(_ kind: ToastKind, progress: Double?, glyph: ToastGlyph? = nil) {
         let was = self.kind
         self.kind = kind
+        self.glyph = glyph
         shownProgress = progress
         let s = bounds.width > 0 ? bounds.width / 24 : 1
         // Points of the 24-unit drawing, y down as it was drawn.
         func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * s, y: (24 - y) * s) }
-        let c = kind.color.cgColor
-        let isProgress = kind == .progress
-        disc.isHidden = isProgress
-        track.isHidden = !isProgress
-        arc.isHidden = !isProgress
+        let isProgress = kind == .progress && glyph == nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for l in [disc, glyph, dot, track] { l.frame = CGRect(x: 0, y: 0, width: 24 * s, height: 24 * s) }
+        // In the transaction: a layer's hidden fades by itself outside one.
+        track.isHidden = !isProgress
+        arc.isHidden = !isProgress
+        for l in [glyphLayer, dot, track] { l.frame = CGRect(x: 0, y: 0, width: 24 * s, height: 24 * s) }
+        glyphLayer.lineWidth = 2.4 * s
         if isProgress {
-            let ring = CGPath(ellipseIn: CGRect(x: 1.8 * s, y: 1.8 * s, width: 20.4 * s, height: 20.4 * s), transform: nil)
+            let ring = CGPath(ellipseIn: CGRect(x: 2.2 * s, y: 2.2 * s, width: 19.6 * s, height: 19.6 * s), transform: nil)
             track.path = ring
             arc.frame = CGRect(x: 0, y: 0, width: 24 * s, height: 24 * s)
             // Starts at the top and runs clockwise.
             let path = CGMutablePath()
-            path.addArc(center: CGPoint(x: 12 * s, y: 12 * s), radius: 10.2 * s, startAngle: .pi / 2,
+            path.addArc(center: CGPoint(x: 12 * s, y: 12 * s), radius: 9.8 * s, startAngle: .pi / 2,
                         endAngle: .pi / 2 - 2 * .pi, clockwise: true)
             arc.path = path
-            arc.strokeColor = c
-            glyph.path = nil
+            glyphLayer.path = nil
             dot.path = nil
             if let progress {
                 arc.removeAnimation(forKey: "spin")
@@ -659,27 +883,33 @@ final class ToastIcon: NSView {
             }
         } else {
             arc.removeAnimation(forKey: "spin")
-            disc.path = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 24 * s, height: 24 * s), transform: nil)
-            disc.fillColor = c
             let g = CGMutablePath()
             let d = CGMutablePath()
-            switch kind {
-            case .success:
-                g.move(to: p(7.2, 12.4)); g.addLine(to: p(10.4, 15.6)); g.addLine(to: p(16.8, 8.8))
-            case .action:
-                g.move(to: p(12, 6.8)); g.addLine(to: p(12, 13.4))
-                d.addEllipse(in: CGRect(origin: p(10.4, 18.8), size: CGSize(width: 3.2 * s, height: 3.2 * s)))
-            case .info:
-                d.addEllipse(in: CGRect(origin: p(10.4, 9), size: CGSize(width: 3.2 * s, height: 3.2 * s)))
-                g.move(to: p(12, 11)); g.addLine(to: p(12, 17.4))
-            case .error:
-                g.move(to: p(8.6, 8.6)); g.addLine(to: p(15.4, 15.4))
-                g.move(to: p(15.4, 8.6)); g.addLine(to: p(8.6, 15.4))
-            case .progress:
-                break
+            if let glyph {
+                // Lucide's link-2; undocked, its halves stand apart.
+                let flip = CGAffineTransform(a: s, b: 0, c: 0, d: -s, tx: 0, ty: 24 * s)
+                let apart: CGFloat = glyph == .unlink ? 1.6 : 0
+                g.addPath(SVGPathData.parse("M9 17H7A5 5 0 0 1 7 7h2"), transform: flip.translatedBy(x: -apart, y: 0))
+                g.addPath(SVGPathData.parse("M15 7h2a5 5 0 1 1 0 10h-2"), transform: flip.translatedBy(x: apart, y: 0))
+                if glyph == .link { g.move(to: CGPoint(x: 8, y: 12).applying(flip)); g.addLine(to: CGPoint(x: 16, y: 12).applying(flip)) }
+            } else {
+                switch kind {
+                case .success:
+                    g.move(to: p(6, 12.6)); g.addLine(to: p(10, 16.6)); g.addLine(to: p(18, 8.2))
+                case .action:
+                    g.move(to: p(12, 5.6)); g.addLine(to: p(12, 13.8))
+                    d.addEllipse(in: CGRect(origin: p(10.4, 19.8), size: CGSize(width: 3.2 * s, height: 3.2 * s)))
+                case .info:
+                    d.addEllipse(in: CGRect(origin: p(10.4, 7.6), size: CGSize(width: 3.2 * s, height: 3.2 * s)))
+                    g.move(to: p(12, 10.8)); g.addLine(to: p(12, 18.4))
+                case .error:
+                    g.move(to: p(7.4, 7.4)); g.addLine(to: p(16.6, 16.6))
+                    g.move(to: p(16.6, 7.4)); g.addLine(to: p(7.4, 16.6))
+                case .progress:
+                    break
+                }
             }
-            glyph.lineWidth = 2.6 * s
-            glyph.path = g
+            glyphLayer.path = g
             dot.path = d
         }
         CATransaction.commit()
@@ -691,7 +921,7 @@ final class ToastIcon: NSView {
             pop.stiffness = 400
             pop.damping = 14
             pop.duration = pop.settlingDuration
-            for l in [disc, glyph, dot] { l.add(pop, forKey: "pop") }
+            for l in [glyphLayer, dot] { l.add(pop, forKey: "pop") }
         }
     }
 
@@ -700,7 +930,7 @@ final class ToastIcon: NSView {
         if let kind {
             let was = self.kind
             self.kind = nil
-            show(kind, progress: shownProgress)
+            show(kind, progress: shownProgress, glyph: glyph)
             self.kind = was
         }
     }

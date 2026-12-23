@@ -12,7 +12,7 @@ extension CanvasViewController {
     /// end are logged by the run itself.
     static let quietCommands: Set<String> = [
         "logs", "remote-run-status", "note-watch", "version", "list", "link-context", "note-get", "load", "input-state",
-        "agent-work", "claude-status", "world-watch", "world-watch-status",
+        "agent-work", "claude-status", "heavy-wait", "world-watch", "world-watch-status",
     ]
 
     /// Not logged: the quiet reads, and a Claude step's end (its start is).
@@ -136,12 +136,38 @@ extension CanvasViewController {
                let own = pane.agentChildPid, own != pid_t(hookPid) {
                 return ["ok": true, "ignored": "nested claude"]
             }
-            let status = (request["status"] as? [String: Any]).flatMap(ClaudeStatus.init(dict:))
+            var numbers = request["status"] as? [String: Any] ?? [:]
+            // The limits belong to the subscription, not to this terminal (19.12): what Claude said here is
+            // kept for every folder and both Macs, and a Claude that has none yet gets the newest of them.
+            var known: [String: Any] = [:]
+            if let dir = request["config_dir"] as? String, let account = AccountNames.shared.account(of: dir) {
+                if request["limits"] as? String == "own" {
+                    AccountLimits.shared.heard(numbers, account: account)
+                } else {
+                    known = AccountLimits.shared.numbers(of: account)
+                    numbers.merge(known) { $1 }
+                }
+            }
+            let status = ClaudeStatus(dict: numbers)
             if status != w.claudeStatus {
                 w.claudeStatus = status
                 RemoteBridge.shared.claudeStatusChanged(w)
             }
-            return ["ok": true]
+            // The colors of "ctx 63%", "5h 63%" and "wk 63%" in the line Claude is about to draw.
+            var inks: [String: [Int]] = [:]
+            for (label, percent) in [("ctx", status?.context), ("5h", status?.fiveHour), ("wk", status?.week)] {
+                guard let ink = percent.flatMap(Palette.usageInk) else { continue }
+                let (r, g, b) = TerminalThemeColors.bytes(ink.dark)
+                inks[label] = [Int(r), Int(g), Int(b)]
+            }
+            var reply: [String: Any] = ["ok": true]
+            if !inks.isEmpty { reply["inks"] = inks }
+            if !known.isEmpty { reply["limits"] = known }
+            // The subscription by its account, as the presets call it (17.12).
+            if let dir = request["config_dir"] as? String, let name = AccountNames.shared.name(ofFolder: dir) {
+                reply["profile"] = name
+            }
+            return reply
 
         case "link":
             // Link two neighbouring Claude terminals, or with "off" unlink one.
@@ -173,7 +199,8 @@ extension CanvasViewController {
 
         case "link-context":
             guard let id = request["id"] as? String else { return ["ok": false, "error": "id is required"] }
-            return ["ok": true, "context": linkContext(for: id, rewake: (request["rewake"] as? Bool) == true) as Any]
+            return ["ok": true, "context": linkContext(for: id, rewake: (request["rewake"] as? Bool) == true,
+                                                          prompt: request["prompt"] as? String) as Any]
 
         case "partner-read":
             guard let id = request["id"] as? String else { return ["ok": false, "error": "id is required"] }
@@ -328,6 +355,9 @@ extension CanvasViewController {
 
         case "load":
             return loadReply()
+
+        case "heavy-wait":
+            return heavyWaitReply(request)
 
         case "remote-run":
             return remoteRunReply(request)
@@ -502,7 +532,7 @@ extension CanvasViewController {
             } else {
                 let kind = (request["kind"] as? String).flatMap(ToastKind.init(rawValue:)) ?? .info
                 let button = (request["button"] as? String).map { ToastButton(title: $0) {} }
-                Toast.shared.show(request["text"] as? String ?? "Docked: this Claude now follows the note", kind: kind,
+                Toast.shared.show(request["text"] as? String ?? "Docked to the note", kind: kind,
                                   duration: request["seconds"] as? Double, progress: request["progress"] as? Double,
                                   button: button)
             }

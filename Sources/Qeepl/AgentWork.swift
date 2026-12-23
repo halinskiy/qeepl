@@ -27,7 +27,7 @@ enum AgentWork {
     /// One background shell of an agent, by the argv of the processes it runs
     /// right now and its age: is it work an update must wait for?
     static func isWork(_ processes: [[String]], age: TimeInterval) -> Bool {
-        guard !processes.isEmpty, age < foreverAfter else { return false }
+        guard !processes.isEmpty, age < foreverAfter, !isGitMonitor(processes) else { return false }
         var waits = false
         for argv in processes {
             let exe = ((argv.first ?? "") as NSString).lastPathComponent
@@ -43,6 +43,15 @@ enum AgentWork {
         // Only a wait for the person and its pipe helpers; helpers alone are
         // a moment of a bigger command, still work.
         return !waits
+    }
+
+    /// Claude Code's own `git fsmonitor--daemon run`, one per repository it
+    /// touched, with the `sh` that ends it when Claude closes. It watches
+    /// files for git and runs until Claude quits: not the agent's work. 12.12
+    /// Qeepl Temp showed "13" in its header with nothing to do, a column of
+    /// these git commands from 17 hours to 2 days old.
+    static func isGitMonitor(_ processes: [[String]]) -> Bool {
+        !processes.isEmpty && processes.allSatisfy { $0.contains("fsmonitor--daemon") }
     }
 
     /// A background shell that only waits for the person: Qeepl's own

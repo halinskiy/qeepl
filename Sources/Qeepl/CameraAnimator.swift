@@ -82,14 +82,14 @@ final class CameraAnimator {
         spring(&lz, &vz, tlz)
 
         let zoom = CGFloat(exp(lz))
-        controller.setCamera(center: CGPoint(x: cx, y: cy), zoom: zoom, fromAnimator: true)
+        controller.setCamera(center: CGPoint(x: cx, y: cy), zoom: zoom)
 
         // Converge when the remaining error is visually imperceptible.
         let screenErr = (abs(cx - tx) + abs(cy - ty)) * Double(zoom)
         let zoomErr = abs(lz - tlz)
         let still = abs(vx) + abs(vy) < 2 && abs(vz) < 0.02
         if screenErr < 0.3, zoomErr < 0.0015, still {
-            controller.setCamera(center: CGPoint(x: tx, y: ty), zoom: CGFloat(exp(tlz)), fromAnimator: true)
+            controller.setCamera(center: CGPoint(x: tx, y: ty), zoom: CGFloat(exp(tlz)))
             cancel()
         }
     }

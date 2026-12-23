@@ -40,11 +40,50 @@ enum QeeplSettings {
         }
     }
 
+    /// What lies under the windows with Solid: an id of `Wallpaper.all`.
+    static var wallpaper: String {
+        get { Wallpaper.current.id }
+        set {
+            guard let paper = Wallpaper.all.first(where: { $0.id == newValue }) else { return }
+            Wallpaper.current = paper
+            app?.applyBlur(animated: true)
+            changed()
+        }
+    }
+
+    /// Takes a picture of the person's own as the ground; false when it could not be kept.
+    static func useOwnWallpaper(_ picture: (image: CGImage, tone: String)) -> Bool {
+        guard Wallpaper.adopt(picture) else { return false }
+        app?.applyBlur(animated: true)
+        changed()
+        return true
+    }
+
+    /// Blur (points) and Dim (0…0.7) of the person's own picture.
+    static var wallpaperBlur: Double {
+        get { Wallpaper.blur }
+        set { Wallpaper.blur = newValue; canvas?.showWallpaper(animated: false); changed() }
+    }
+
+    static var wallpaperDim: Double {
+        get { Wallpaper.dim }
+        set { Wallpaper.dim = newValue; canvas?.showWallpaper(animated: false); changed() }
+    }
+
     static var windowGap: Int {
-        get { Int(CanvasGrid.gap.rounded()) }
+        get { Int(CanvasGrid.chosenGap.rounded()) }
         set {
             let gap = CGFloat(min(16, max(0, newValue)))
             if let canvas { canvas.setGridGap(gap) } else { CanvasGrid.gap = gap }
+            changed()
+        }
+    }
+
+    /// Adjacent or Nodes (0.4.480): how windows dock.
+    static var dockMode: DockMode {
+        get { DockMode.current }
+        set {
+            if let canvas { canvas.setDockMode(newValue) } else { DockMode.current = newValue }
             changed()
         }
     }
@@ -62,6 +101,11 @@ enum QeeplSettings {
     static var edgeGlow: Bool {
         get { EdgeGlow.enabled }
         set { EdgeGlow.enabled = newValue; canvas?.updateEdgeGlow(); changed() }
+    }
+
+    static var notifications: Bool {
+        get { CanvasChrome.showsNotifications }
+        set { CanvasChrome.showsNotifications = newValue; canvas?.applyCanvasChrome(); changed() }
     }
 
     /// Index into `SleepAfter.steps` (30 min … 6 h, never).
@@ -93,6 +137,21 @@ enum QeeplSettings {
     static var simpleClaude: Bool {
         get { TerminalPane.simpleEnabled }
         set { TerminalPane.simpleEnabled = newValue; changed() }
+    }
+
+    /// A picture over a terminal that is waking up, and which one (0.4.477).
+    static var loadingScreen: Bool {
+        get { LoadingScreen.enabled }
+        set { LoadingScreen.enabled = newValue; changed() }
+    }
+
+    static var loadingAnimation: String {
+        get { LoadingScreen.current.rawValue }
+        set {
+            guard let style = LoadingScreen(rawValue: newValue) else { return }
+            LoadingScreen.current = style
+            changed()
+        }
     }
 
     static var allowRemote: Bool {
@@ -134,7 +193,12 @@ enum QeeplSettings {
         [
             "background": background.rawValue,
             "backgroundChoices": Background.allCases.map(\.rawValue),
+            "wallpaper": wallpaper,
+            "wallpaperChoices": Wallpaper.all.map(\.id),
+            "wallpaperBlur": wallpaperBlur,
+            "wallpaperDim": wallpaperDim,
             "windowGap": windowGap,
+            "dockMode": dockMode.rawValue,
             "showTools": showTools,
             "showMinimap": showMinimap,
             "edgeGlow": edgeGlow,
@@ -144,6 +208,9 @@ enum QeeplSettings {
             "darkNotes": darkNotes,
             "lightTerminals": lightTerminals,
             "simpleClaude": simpleClaude,
+            "loadingScreen": loadingScreen,
+            "loadingAnimation": loadingAnimation,
+            "loadingAnimationChoices": LoadingScreen.allCases.map(\.rawValue),
             "allowRemote": allowRemote,
             "highlightWorking": highlightWorking,
             "colorTheme": colorTheme,
@@ -162,9 +229,34 @@ enum QeeplSettings {
                 return "background is one of: " + Background.allCases.map(\.rawValue).joined(separator: ", ")
             }
             background = b
+        case "wallpaper":
+            guard let s = value as? String else { return "wallpaper is an id from wallpaperChoices or a path to a picture" }
+            if let paper = Wallpaper.all.first(where: { $0.id == s.lowercased() }) {
+                wallpaper = paper.id
+            } else if s.hasPrefix("/") || s.hasPrefix("~/") {
+                guard let picture = Wallpaper.read(URL(fileURLWithPath: (s as NSString).expandingTildeInPath)) else {
+                    return "wallpaper: no picture Qeepl can read at \(s)"
+                }
+                guard useOwnWallpaper(picture) else { return "wallpaper: the picture could not be kept" }
+            } else {
+                return "wallpaper is one of: " + Wallpaper.all.map(\.id).joined(separator: ", ") + " (or a path to a picture)"
+            }
+            // It shows only on the Solid canvas.
+            if background != .solid { background = .solid }
+        case "wallpaperBlur":
+            guard let n = number() else { return "wallpaperBlur is a number of points, 0…80 (your own picture only)" }
+            wallpaperBlur = n
+        case "wallpaperDim":
+            guard let n = number() else { return "wallpaperDim is 0…0.7 (your own picture only)" }
+            wallpaperDim = n > 1 ? n / 100 : n
         case "windowGap":
             guard let n = number() else { return "windowGap is a number of points, 0…16" }
             windowGap = Int(n.rounded())
+        case "dockMode":
+            guard let m = (value as? String).flatMap({ $0.lowercased() == "default" ? .adjacent : DockMode(rawValue: $0.lowercased()) }) else {
+                return "dockMode is default (adjacent) or nodes"
+            }
+            dockMode = m
         case let k where !Licensing.pro && ["lightTerminals", "simpleClaude", "allowRemote"].contains(k):
             return Licensing.proOnly(key == "lightTerminals" ? .lightTerminals : key == "simpleClaude" ? .simpleTerminals : .macs)
         case "colorTheme":
@@ -172,10 +264,15 @@ enum QeeplSettings {
                 return "colorTheme is one of: " + ColorTheme.all.map(\.id).joined(separator: ", ")
             }
             colorTheme = id
+        case "loadingAnimation":
+            guard let id = (value as? String)?.lowercased(), LoadingScreen(rawValue: id) != nil else {
+                return "loadingAnimation is one of: " + LoadingScreen.allCases.map(\.rawValue).joined(separator: ", ")
+            }
+            loadingAnimation = id
         case "highlightWorking":
             guard let b = bool() else { return "highlightWorking is true or false" }
             highlightWorking = b
-        case "showTools", "showMinimap", "edgeGlow", "darkNotes", "lightTerminals", "simpleClaude", "allowRemote":
+        case "showTools", "showMinimap", "edgeGlow", "darkNotes", "lightTerminals", "simpleClaude", "loadingScreen", "allowRemote":
             guard let b = bool() else { return "\(key) is true or false" }
             switch key {
             case "showTools": showTools = b
@@ -184,6 +281,7 @@ enum QeeplSettings {
             case "darkNotes": darkNotes = b
             case "lightTerminals": lightTerminals = b
             case "simpleClaude": simpleClaude = b
+            case "loadingScreen": loadingScreen = b
             default: allowRemote = b
             }
         case "sleepAfter":
@@ -200,7 +298,7 @@ enum QeeplSettings {
             guard let n = number() else { return "sleepingOpacity is 0.05…1" }
             sleepingOpacity = min(1, max(0.05, n > 1 ? n / 100 : n))
         default:
-            return "unknown setting \(key); known: background, windowGap, colorTheme, highlightWorking, showTools, showMinimap, edgeGlow, sleepAfter, sleepingOpacity, darkNotes, lightTerminals, allowRemote"
+            return "unknown setting \(key); known: background, wallpaper, wallpaperBlur, wallpaperDim, windowGap, dockMode, colorTheme, highlightWorking, showTools, showMinimap, edgeGlow, sleepAfter, sleepingOpacity, darkNotes, lightTerminals, allowRemote"
         }
         return nil
     }

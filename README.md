@@ -37,10 +37,10 @@ Qeepl puts every terminal and note on one canvas that you pan and zoom like a ma
 
 ## See it work
 
-Claude, docked to a note, plans a change as tasks and works through them. The last task asks you to review the change: you answer from the card in the corner, and Claude commits. Shown at 2× speed.
+Claude, docked to a note, plans a release as tasks and works through them. Before the commit it asks you in the note: you answer from the card in the corner, and Claude commits on a new branch. The agent's work runs faster, as the caption marks.
 
 <p align="center">
-  <img src="images/demo.webp" width="860" alt="A Claude Code terminal docked to a note plans a shipping rule as tasks, works through them, asks for a review in a poll, and commits after the answer from the question card">
+  <img src="images/demo.webp" width="860" alt="A Claude Code terminal docked to a note plans a release as tasks, works through them, asks before the commit in a poll, and commits on a new branch after the answer from the question card">
 </p>
 
 ## Quick start
@@ -70,10 +70,10 @@ Claude, docked to a note, plans a change as tasks and works through them. The la
 **Canvas**
 
 - Terminals and notes on one infinite canvas. Two fingers pan, a pinch or Command with scroll zooms, and a double tap with two fingers shows every window and then returns to 100%.
-- Windows sit in the cells of a grid and can be docked to each other. A docked group moves as one.
+- Windows sit in the cells of a grid and can be docked to each other. A docked group moves as one. The Nodes docking mode (Settings > Canvas > Docking) links any two windows wherever they stand, with a line through the gaps between them.
 - ⌘F finds a window by its title, ⌘\` flies to the next window and ⌘9 shows them all.
 - A minimap in the corner shows where you are among your windows. A click on it flies there.
-- A window you have not used for a while falls asleep into a still picture (Settings > Sleep Idle Windows After). A right click wakes it.
+- A window you have not used for a while falls asleep into a still picture (Settings > Sleep Idle Windows After), and Lock Window in its right-click menu puts it to sleep at once. A right click wakes it. A window that cannot come back says why on waking, with Close window.
 - ⌘Z undoes moving and closing windows, and ⌘⇧T brings back the last closed one.
 - A right click opens a small card menu at the pointer: on the empty canvas it makes a terminal or a note right there.
 - Settings (⌘,) slide in as a panel at the right edge of the canvas.
@@ -92,10 +92,11 @@ Claude, docked to a note, plans a change as tasks and works through them. The la
 **Notes**
 
 - Notes sit on the canvas next to the terminals. A note is a task list that you and your agents share: the task an agent is working on shows a spinner and a time estimate, and finished tasks go to an archive sorted by date.
-- A note with tasks shows as a board with the tabs Tasks, Done, Later and For the agent. A task opens in place with its conversation and a reply line. Edit as Text in the note's right-click menu shows the plain text, Show as Board brings the board back.
+- A note with tasks shows as a board with the tabs Tasks, Done, Later and Notes. A task opens in place with its conversation and a reply line. Edit as Text in the note's right-click menu shows the plain text, Show as Board brings the board back.
 - Every task has a field for your answer. Agents ask with polls, and the options sit right in the note, so one click answers.
 - Dock a note to a Claude Code terminal and the agent gets your answers from that note as soon as you send them.
 - Share a note as a web page that updates itself. Anyone with the link can read it and leave a comment. Sharing runs on your own Cloudflare account and is set up from Settings.
+- Share windows, or the whole canvas, by link from the right-click menu. Guests watch them live in any browser and see everyone's pointers. A guest types into a terminal or edits a note only where you allow it, and nothing of the canvas is kept on the server.
 
 **Agents use the canvas too**
 
@@ -136,7 +137,7 @@ Claude Code reports whether it is working, done or waiting through hooks that Qe
 | Diagnostics | Crash reports, errors, counters and timings, the Mac model, the macOS version and the Mac's name. Never window titles, file paths, clipboard contents or keystrokes | Always, to Qeepl's own telemetry server |
 | Updates | A request for the update feed on GitHub Pages and the download from GitHub Releases | When Qeepl looks for a new version |
 | Your other Mac | Terminal output, what you type into its windows, notes | Only after you connect the Macs in Settings, directly between them |
-| Shared notes | The text of a shared note, comments and who is viewing it. While sharing is set up, a Mac you are using also tells your Worker once a minute that you are there, so the Telegram bot knows when you are away | Only for notes you share, to your own Cloudflare Worker |
+| Shared notes and windows | The text of a shared note, comments and who is viewing it. Pictures of the windows you share while guests watch, and the guests' pointers. While sharing is set up, a Mac you are using also tells your Worker once a minute that you are there, so the Telegram bot knows when you are away | Only for what you share, to your own Cloudflare Worker. Nothing of the canvas is kept there |
 | Telegram | One line notices, and a screenshot of a window when you ask for one | Only if you set up the bot |
 | License | Your license key and an install ID | Only when you enter a license key |
 

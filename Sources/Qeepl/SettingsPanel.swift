@@ -12,7 +12,7 @@ import QuartzCore
 /// same values (IPC `settings`, MCP `qeepl_settings`) and an open page shows them.
 
 enum SettingsPage: Equatable {
-    case root, theme, presets, preset(Int), bot, sharing, folders, profiles, newProfile, renameProfile, deleteProfile, controls, pro, admin
+    case root, wallpaper, theme, loading, presets, preset(Int), bot, sharing, folders, profiles, newProfile, renameProfile, deleteProfile, controls, pro, admin
 
     /// What Pro this page sets up; on Free it opens the Pro page instead.
     var feature: ProFeature? {
@@ -32,7 +32,9 @@ enum SettingsPage: Equatable {
     var name: String {
         switch self {
         case .root: return "root"
+        case .wallpaper: return "wallpaper"
         case .theme: return "theme"
+        case .loading: return "loading"
         case .presets: return "presets"
         case .preset(let i): return "preset:\(i)"
         case .bot: return "bot"
@@ -50,7 +52,7 @@ enum SettingsPage: Equatable {
 
     init?(name: String) {
         if name.hasPrefix("preset:"), let i = Int(name.dropFirst(7)) { self = .preset(i); return }
-        let all: [SettingsPage] = [.root, .theme, .presets, .bot, .sharing, .folders, .profiles, .newProfile,
+        let all: [SettingsPage] = [.root, .wallpaper, .theme, .loading, .presets, .bot, .sharing, .folders, .profiles, .newProfile,
                                    .renameProfile, .deleteProfile, .controls, .pro, .admin]
         guard let page = all.first(where: { $0.name == name }) else { return nil }
         self = page
@@ -69,7 +71,7 @@ enum SettingsPage: Equatable {
 }
 
 @MainActor
-final class SettingsPanel: NSView, @MainActor CursorProviding {
+final class SettingsPanel: NSView, CursorProviding {
     static let width: CGFloat = 420
     static let margin: CGFloat = 12
     static let header: CGFloat = 76
@@ -104,6 +106,7 @@ final class SettingsPanel: NSView, @MainActor CursorProviding {
     private var keyMonitor: Any?
     private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
+    private var drawnGround = ""
     private var signature = ""
     private var ownsWheel = false
 
@@ -279,7 +282,9 @@ final class SettingsPanel: NSView, @MainActor CursorProviding {
     func title(of page: SettingsPage) -> String {
         switch page {
         case .root: return L("Settings")
+        case .wallpaper: return L("Wallpaper")
         case .theme: return L("Color Theme")
+        case .loading: return L("Animation")
         case .presets: return L("Terminal Presets")
         case .preset(let i):
             let name = presets.rows.indices.contains(i) ? presets.rows[i].name : ""
@@ -480,6 +485,7 @@ final class SettingsPanel: NSView, @MainActor CursorProviding {
             MainActor.assumeIsolated { self?.refreshValues() }
         })
         signature = stateSignature
+        drawnGround = groundSignature
         let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.tick() }
         }
@@ -506,9 +512,22 @@ final class SettingsPanel: NSView, @MainActor CursorProviding {
         if now != signature {
             signature = now
             rebuild { [.root, .bot, .sharing, .folders, .profiles].contains($0) }
+        } else if groundSignature != drawnGround {
+            rebuildGround()
         } else {
             refreshValues()
         }
+    }
+
+    /// Wallpaper stands under Background only with Solid, and an agent may
+    /// switch either: the two pages that show the ground are drawn again.
+    func rebuildGround(pages: [SettingsPage] = [.root, .wallpaper, .loading]) {
+        drawnGround = groundSignature
+        rebuild { pages.contains($0) }
+    }
+
+    private var groundSignature: String {
+        "\(QeeplSettings.background.rawValue)#\(QeeplSettings.wallpaper)#\(Wallpaper.own?.file?.lastPathComponent ?? "")#\(QeeplSettings.loadingScreen)#\(QeeplSettings.loadingAnimation)"
     }
 
     private var stateSignature: String {
@@ -686,6 +705,8 @@ enum SettingsBlock {
     /// A section title (or none) over a rounded group of rows.
     case section(String?, [SettingsRow])
     case presetList(PresetListView)
+    /// Grounds to pick, under their title.
+    case tiles(String, WallpaperTiles)
     case text(String, Tone)
     case buttons([NSButton])
     /// A field with its label over it, `lines` high.
@@ -699,6 +720,7 @@ final class SettingsPageView: NSView {
     override var isFlipped: Bool { true }
     private(set) var contentHeight: CGFloat = 0
     private(set) var rows: [SettingsRow] = []
+    private(set) var tiles: [WallpaperTiles] = []
     /// The field that takes the keys when the page opens.
     var firstField: NSView?
     static let inset: CGFloat = 20
@@ -713,9 +735,7 @@ final class SettingsPageView: NSView {
             case .section(let title, let rows):
                 guard !rows.isEmpty else { continue }
                 if let title {
-                    let head = NSTextField(labelWithString: title)
-                    head.font = .systemFont(ofSize: 12, weight: .semibold)
-                    head.textColor = Palette.ink.withAlphaComponent(0.55)
+                    let head = Self.caption(title)
                     head.frame = NSRect(x: Self.inset + SettingsRow.inset, y: y, width: width - 2 * (Self.inset + SettingsRow.inset), height: 16)
                     addSubview(head)
                     y += 24
@@ -740,6 +760,17 @@ final class SettingsPageView: NSView {
                 list.arrange()
                 addSubview(list)
                 y += list.height + 14
+            case .tiles(let title, let tiles):
+                let head = Self.caption(title)
+                // A label keeps 2 points before its words: they start where the tiles do.
+                head.frame = NSRect(x: Self.inset - 2, y: y, width: width - 2 * Self.inset, height: 16)
+                addSubview(head)
+                y += 24
+                tiles.arrange(width: width - 2 * Self.inset)
+                tiles.setFrameOrigin(NSPoint(x: Self.inset, y: y))
+                addSubview(tiles)
+                self.tiles.append(tiles)
+                y += tiles.frame.height + 22
             case .text(let s, let tone):
                 let mark: NSView? = switch tone {
                 case .connected: {
@@ -815,7 +846,17 @@ final class SettingsPageView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    func refreshValues() { rows.forEach { $0.refresh() } }
+    private static func caption(_ title: String) -> NSTextField {
+        let head = NSTextField(labelWithString: title)
+        head.font = .systemFont(ofSize: 12, weight: .semibold)
+        head.textColor = Palette.ink.withAlphaComponent(0.55)
+        return head
+    }
+
+    func refreshValues() {
+        rows.forEach { $0.refresh() }
+        tiles.forEach { $0.refresh() }
+    }
 }
 
 /// The presets a new terminal offers, as the panel edits them: the store's

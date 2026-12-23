@@ -22,6 +22,8 @@ final class NoteFeed {
     /// one, or one started before the agent's next step, leaves.
     var waker: Int?
     var wakerSince: Date?
+    /// Its waiter asked a moment ago: an answer would wake this agent.
+    var isWaiting: Bool { lastWatch.map { Date().timeIntervalSince($0) < 60 } ?? false }
     var wakersSeen: [Int] = []
     /// What the waiter was last handed (28.11: an answer marked seen went
     /// into a socket the waiter had already given up on, Qeepl's main thread

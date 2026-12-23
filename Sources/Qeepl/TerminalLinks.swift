@@ -106,9 +106,14 @@ final class LinkLayerView: NSView, CursorProviding {
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let p = convert(point, from: superview)
-        guard let controller else { return nil }
+        guard controller != nil else { return nil }
         if knobs().contains(where: { knobRect($0.knob).contains(p) }) { return self }
         if let candidate, knobRect(candidate.seam.knob).contains(p) { return self }
+        if dragFrom != nil { return self }
+        if let port, portRect(port.point).contains(p) { return self }
+        if endDrag != nil || routeEnd(at: p) != nil { return self }
+        if let cut, knobRect(cut.layer.position).contains(p) { return self }
+        if routeLine(at: p) != nil { return self }
         return nil
     }
 
@@ -119,8 +124,8 @@ final class LinkLayerView: NSView, CursorProviding {
     private func knobs() -> [(link: TerminalLink, knob: NSPoint)] {
         guard let controller else { return [] }
         return controller.allLinks.compactMap { link in
-            guard let s = controller.seam(of: link) else { return nil }
-            return (link, s.knob)
+            guard let k = controller.linkKnob(of: link) else { return nil }
+            return (link, k)
         }
     }
 
@@ -129,10 +134,12 @@ final class LinkLayerView: NSView, CursorProviding {
         let p = convert(event.locationInWindow, from: nil)
         defer {
             updateHover(at: p)
+            updateEndHover(at: p)
             // The hand over a knob on every move: the windows under the link
             // layer set their own cursor and beat its cursor rects (0.4.148).
-            if overKnob(p) { NSCursor.pointingHand.set() }
+            if let c = cursor(atWindowPoint: event.locationInWindow) { c.set() }
         }
+        updatePort(at: p)
         let found = controller.linkCandidate(near: p)
         if found?.a == candidate?.a, found?.b == candidate?.b {
             if let found, let layer = candidateLayer { place(layer, seam: found.seam) }
@@ -150,6 +157,7 @@ final class LinkLayerView: NSView, CursorProviding {
             if scale > 1 { knob.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale)) }
             place(knob, seam: found.seam)
             layer?.addSublayer(knob)
+            knob.zPosition = 11
             candidateLayer = knob
         }
     }
@@ -159,6 +167,21 @@ final class LinkLayerView: NSView, CursorProviding {
         let p = convert(event.locationInWindow, from: nil)
         if let link = knobs().first(where: { knobRect($0.knob).contains(p) })?.link {
             controller.undock(link)
+        } else if let cut, knobRect(cut.layer.position).contains(p) {
+            let link = cut.link
+            hideCut()
+            Log.info("link", "line removed with its cross")
+            controller.undock(link)
+            return
+        } else if let end = routeEnd(at: p) {
+            beginEndDrag(end, at: p)
+            return
+        } else if let link = routeLine(at: p) {
+            showCut(for: link, at: p)
+            return
+        } else if let port, portRect(port.point).contains(p) {
+            beginLine(from: port)
+            return
         } else if let c = candidate, knobRect(c.seam.knob).contains(p) {
             candidate = nil
             candidateLayer?.removeFromSuperlayer()
@@ -170,8 +193,10 @@ final class LinkLayerView: NSView, CursorProviding {
     }
 
     private func overKnob(_ p: NSPoint) -> Bool {
-        guard let controller else { return false }
+        guard controller != nil else { return false }
         if let c = candidate, knobRect(c.seam.knob).contains(p) { return true }
+        if dragFrom != nil { return true }
+        if let port, portRect(port.point).contains(p) { return true }
         return knobs().contains { knobRect($0.knob).contains(p) }
     }
 
@@ -179,7 +204,12 @@ final class LinkLayerView: NSView, CursorProviding {
     /// resize edges (`canvasCursor`). Without an answer here the knob, which
     /// sits right on two windows' edges, showed the resize arrows (06.12).
     func cursor(atWindowPoint point: NSPoint) -> NSCursor? {
-        overKnob(convert(point, from: nil)) ? .pointingHand : nil
+        let p = convert(point, from: nil)
+        if endDrag != nil { return .closedHand }
+        if overKnob(p) { return .pointingHand }
+        if let cut, knobRect(cut.layer.position).contains(p) { return .pointingHand }
+        if routeEnd(at: p) != nil { return .openHand }
+        return routeLine(at: p) != nil ? .pointingHand : nil
     }
 
     override func resetCursorRects() {
@@ -187,6 +217,9 @@ final class LinkLayerView: NSView, CursorProviding {
         _ = controller
         for k in knobs() { addCursorRect(knobRect(k.knob), cursor: .pointingHand) }
         if let candidate { addCursorRect(knobRect(candidate.seam.knob), cursor: .pointingHand) }
+        if let port { addCursorRect(portRect(port.point), cursor: .pointingHand) }
+        for e in routeEnds() { addCursorRect(endRect(e.point), cursor: .openHand) }
+        if let cut { addCursorRect(knobRect(cut.layer.position), cursor: .pointingHand) }
     }
 
     // MARK: Hover
@@ -202,7 +235,7 @@ final class LinkLayerView: NSView, CursorProviding {
             knob = c
         } else {
             for g in drawn.values {
-                if let k = g.sublayers?.first(where: { $0.name == "knob" }), knobRect(k.position).contains(p) {
+                if let k = Self.knob(of: g), knobRect(k.position).contains(p) {
                     knob = k; break
                 }
             }
@@ -231,11 +264,13 @@ final class LinkLayerView: NSView, CursorProviding {
     override func mouseExited(with event: NSEvent) {
         if let old = hovered { setHighlighted(old, false) }
         hovered = nil
+        if endDrag == nil { scaleEnd(hoveredEnd, 1); hoveredEnd = nil }
     }
 
     /// The knob drawn for a dock, whichever way round the pair is named.
     func knobLayer(of link: TerminalLink) -> CALayer? {
-        (drawn[link.a + "|" + link.b] ?? drawn[link.b + "|" + link.a])?.sublayers?.first { $0.name == "knob" }
+        let group = ["s|", "r|"].lazy.compactMap { k in self.drawn[k + link.a + "|" + link.b] ?? self.drawn[k + link.b + "|" + link.a] }.first
+        return group.flatMap(Self.knob(of:))
     }
 
     // MARK: Drawing
@@ -247,21 +282,58 @@ final class LinkLayerView: NSView, CursorProviding {
         CATransaction.setDisableActions(true)
         var keep: Set<String> = []
         for link in controller.allLinks {
-            guard let seam = controller.seam(of: link) else { continue }
-            let key = link.a + "|" + link.b
-            keep.insert(key)
-            let group = drawn[key] ?? {
-                let g = Self.makeSeam()
-                root.addSublayer(g)
-                drawn[key] = g
-                return g
-            }()
-            layoutSeam(group, seam: seam, asleep: controller.sleepingSides(of: link, seam: seam))
+            // Mid-regap two facing windows show one shape that is the seam
+            // at one end and the line at the other (0.4.487).
+            if let morph = controller.regapMorph,
+               let wa = controller.canvasWindows.first(where: { $0.id == link.a }),
+               let wb = controller.canvasWindows.first(where: { $0.id == link.b }),
+               let face = Self.facing(wa.frame, wb.frame) {
+                let key = "m|" + link.a + "|" + link.b
+                keep.insert(key)
+                let group = drawn[key] ?? {
+                    let g = Self.makeMorph()
+                    root.addSublayer(g)
+                    liftKnob(of: g)
+                    drawn[key] = g
+                    return g
+                }()
+                layoutMorph(group, gap: face.gap, vertical: face.vertical, morph: morph,
+                            asleep: wa.seamSleeps || wb.seamSleeps)
+                continue
+            }
+            if let seam = controller.seam(of: link) {
+                let key = "s|" + link.a + "|" + link.b
+                keep.insert(key)
+                let group = drawn[key] ?? {
+                    let g = Self.makeSeam()
+                    root.addSublayer(g)
+                    liftKnob(of: g)
+                    drawn[key] = g
+                    return g
+                }()
+                layoutSeam(group, seam: seam, asleep: controller.sleepingSides(of: link, seam: seam))
+            } else if DockMode.isNodes || controller.regapAnimating, let route = controller.route(of: link) {
+                // Nodes (0.4.480): a line through the gaps. Default draws no
+                // line: a pair apart there is over (22.12, it showed as a line).
+                let key = "r|" + link.a + "|" + link.b
+                keep.insert(key)
+                let group = drawn[key] ?? {
+                    let g = Self.makeRoute()
+                    root.addSublayer(g)
+                    liftKnob(of: g)
+                    drawn[key] = g
+                    return g
+                }()
+                let asleep = [link.a, link.b].contains { id in controller.canvasWindows.first { $0.id == id }?.seamSleeps == true }
+                layoutRoute(group, route: route, asleep: asleep)
+            }
         }
         for (key, l) in drawn where !keep.contains(key) {
             l.removeFromSuperlayer()
+            Self.knob(of: l)?.removeFromSuperlayer()
             drawn[key] = nil
         }
+        if let cut, !controller.allLinks.contains(cut.link) { hideCut() }
         if let c = candidate, let layer = candidateLayer {
             if let s = controller.linkCandidateSeam(c.a, c.b) { place(layer, seam: s) } else {
                 layer.removeFromSuperlayer(); candidateLayer = nil; candidate = nil
@@ -269,6 +341,126 @@ final class LinkLayerView: NSView, CursorProviding {
         }
         CATransaction.commit()
         window?.invalidateCursorRects(for: self)
+    }
+
+    // MARK: Seam ⇄ line (0.4.487)
+
+    /// Two windows face each other across a gap (side by side or one above
+    /// the other, sharing enough edge): the gap between them, its width may
+    /// dip below zero while a spring overshoots.
+    static func facing(_ a: NSRect, _ b: NSRect) -> (gap: NSRect, vertical: Bool)? {
+        let (l, r) = a.minX <= b.minX ? (a, b) : (b, a)
+        let y0 = max(l.minY, r.minY), y1 = min(l.maxY, r.maxY)
+        let dx = r.minX - l.maxX
+        if dx > -40, dx <= 200, y1 - y0 >= 120 {
+            return (NSRect(x: l.maxX, y: y0, width: dx, height: y1 - y0), true)
+        }
+        let (t, u) = a.minY <= b.minY ? (a, b) : (b, a)
+        let x0 = max(t.minX, u.minX), x1 = min(t.maxX, u.maxX)
+        let dy = u.minY - t.maxY
+        if dy > -40, dy <= 200, x1 - x0 >= 120 {
+            return (NSRect(x: x0, y: t.maxY, width: x1 - x0, height: dy), false)
+        }
+        return nil
+    }
+
+    /// Sublayers by name: "goo", "rail1", "rail2", "end1", "end2", "knob".
+    private static func makeMorph() -> CALayer {
+        let g = CALayer()
+        for name in ["goo", "rail1", "rail2", "end1", "end2"] {
+            let l = CALayer()
+            l.name = name
+            if name.hasPrefix("end") { l.bounds = NSRect(x: 0, y: 0, width: 10, height: 10); l.cornerRadius = 5 }
+            g.addSublayer(l)
+        }
+        let knob = makeKnob(fill: blue, icon: Palette.onAccent)
+        knob.name = "knob"
+        let moon: CALayer
+        if let lucide = LucideLayer(name: "moon", size: 18, lineWidth: 2.2) {
+            lucide.tint = moonBlue.cgColor
+            lucide.position = CGPoint(x: Self.knobSize / 2, y: Self.knobSize / 2)
+            moon = lucide
+        } else {
+            moon = iconLayer(moonPath(), color: moonBlue, name: "moon")
+        }
+        moon.name = "moon"
+        moon.isHidden = true
+        knob.addSublayer(moon)
+        g.addSublayer(knob)
+        return g
+    }
+
+    /// How much of a line the shape is (0 the seam, 1 the line) at time t:
+    /// to Nodes the seam draws in first, then the parting windows stretch
+    /// it; to Default the windows come close first, then it spreads.
+    static func lineness(_ morph: (t: CGFloat, toNodes: Bool)) -> CGFloat {
+        func smooth(_ x: CGFloat) -> CGFloat { let c = min(max(x, 0), 1); return c * c * (3 - 2 * c) }
+        return morph.toNodes ? smooth(morph.t / 0.3) : 1 - smooth((morph.t - 0.55) / 0.45)
+    }
+
+    private func layoutMorph(_ g: CALayer, gap: NSRect, vertical: Bool, morph: (t: CGFloat, toNodes: Bool), asleep: Bool) {
+        let f = Self.lineness(morph)
+        let inset: CGFloat = 28
+        // Across the gap (may be a hair below zero) and along the edges.
+        let across = vertical ? gap.width : gap.height
+        let along = max(0, (vertical ? gap.height : gap.width) - 2 * inset)
+        // Slime: short, it is a fat drop; stretched, a thin line.
+        let thick = 3 + 9 * max(0, 1 - max(across, 0) / CanvasGrid.nodeGap)
+        let ext = along + (thick - along) * f
+        let lo = min(vertical ? gap.minX : gap.minY, (vertical ? gap.minX : gap.minY) + across)
+        let w = max(abs(across), 2)
+        let mid = CGPoint(x: gap.midX, y: gap.midY)
+        func rect(acrossAt a: CGFloat, width: CGFloat, along e: CGFloat) -> NSRect {
+            vertical ? NSRect(x: a, y: mid.y - e / 2, width: width, height: e)
+                     : NSRect(x: mid.x - e / 2, y: a, width: e, height: width)
+        }
+        let color = asleep ? Self.blue.withAlphaComponent(0.55) : Self.blue
+        for l in (g.sublayers ?? []) + [Self.knob(of: g)].compactMap({ $0 }) {
+            switch l.name {
+            case "goo":
+                l.frame = rect(acrossAt: lo, width: w, along: ext)
+                l.cornerRadius = min(l.bounds.width, l.bounds.height) / 2 * f
+                l.backgroundColor = color.withAlphaComponent(Self.bandAlpha + (1 - Self.bandAlpha) * f).cgColor
+            case "rail1", "rail2":
+                let at = l.name == "rail1" ? lo - 4 : lo + w + 1
+                l.frame = rect(acrossAt: at, width: 3, along: ext)
+                l.cornerRadius = 1.5
+                l.backgroundColor = color.cgColor
+                l.opacity = Float(1 - f)
+            case "end1", "end2":
+                let at = l.name == "end1" ? lo : lo + w
+                l.position = vertical ? CGPoint(x: at, y: mid.y) : CGPoint(x: mid.x, y: at)
+                l.backgroundColor = color.cgColor
+                l.opacity = Float(f)
+            case "knob":
+                l.position = mid
+                l.setValue(asleep, forKey: "asleep")
+                l.sublayers?.first { $0.name == "link" }?.isHidden = asleep
+                l.sublayers?.first { $0.name == "moon" }?.isHidden = !asleep
+                if l !== hovered { l.backgroundColor = (asleep ? Self.sleepFill : Self.blue).cgColor }
+            default: break
+            }
+        }
+    }
+
+    /// Every knob sits above every line (0.4.486): a link's group is one
+    /// layer, and the line of a link drawn later crossed an earlier knob.
+    private lazy var knobsLayer: CALayer = {
+        let l = CALayer()
+        l.zPosition = 10
+        layer?.addSublayer(l)
+        return l
+    }()
+
+    private func liftKnob(of g: CALayer) {
+        guard let k = g.sublayers?.first(where: { $0.name == "knob" }) else { return }
+        k.removeFromSuperlayer()
+        knobsLayer.addSublayer(k)
+        g.setValue(k, forKey: "knob")
+    }
+
+    static func knob(of g: CALayer) -> CALayer? {
+        (g.value(forKey: "knob") as? CALayer) ?? g.sublayers?.first { $0.name == "knob" }
     }
 
     private func place(_ knob: CALayer, seam: LinkSeam) {
@@ -336,7 +528,7 @@ final class LinkLayerView: NSView, CursorProviding {
     private func layoutSeam(_ g: CALayer, seam: LinkSeam, asleep: (first: Bool, second: Bool, both: Bool) = (false, false, false)) {
         let rail: CGFloat = 3, inset: CGFloat = 28
         let any = asleep.first || asleep.second
-        for l in g.sublayers ?? [] {
+        for l in (g.sublayers ?? []) + [Self.knob(of: g)].compactMap({ $0 }) {
             switch l.name {
             case "fill":
                 l.backgroundColor = Self.blue.withAlphaComponent(any ? 0.07 : Self.bandAlpha).cgColor
@@ -421,6 +613,449 @@ final class LinkLayerView: NSView, CursorProviding {
         return knob
     }
 
+    // MARK: Nodes (0.4.480)
+
+    /// The port under the pointer: in the gap beside a window's edge, where a
+    /// line to another window starts. Shown only there, one at a time.
+    private var port: (id: String, point: CGPoint)?
+    private var portLayer: CALayer?
+    /// A line being drawn from a port to the pointer.
+    private var dragFrom: (id: String, point: CGPoint)?
+    private var rubber: CAShapeLayer?
+
+    static let portSize: CGFloat = 24
+
+    private func portRect(_ p: CGPoint) -> NSRect {
+        let s = (Self.portSize + 12) * (controller?.knobScale ?? 1)
+        return NSRect(x: p.x - s / 2, y: p.y - s / 2, width: s, height: s)
+    }
+
+    private func updatePort(at p: NSPoint) {
+        guard dragFrom == nil else { return }
+        // Over a link's knob or a line's end, those win.
+        let found = knobs().contains { knobRect($0.knob).contains(p) } || routeEnd(at: p) != nil ? nil : controller?.nodePort(near: p)
+        if found?.id == port?.id, let found, let layer = portLayer {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.position = found.point
+            CATransaction.commit()
+            port = found
+            return
+        }
+        defer { window?.invalidateCursorRects(for: self) }
+        portLayer?.removeFromSuperlayer()
+        portLayer = nil
+        port = found
+        guard let found else { return }
+        let layer = Self.makePort()
+        let scale = controller?.knobScale ?? 1
+        if scale > 1 { layer.setAffineTransform(CGAffineTransform(scaleX: scale, y: scale)) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.position = found.point
+        self.layer?.addSublayer(layer)
+        CATransaction.commit()
+        layer.zPosition = 11
+        portLayer = layer
+    }
+
+    private func beginLine(from port: (id: String, point: CGPoint)) {
+        dragFrom = port
+        let line = CAShapeLayer()
+        line.strokeColor = Self.blue.cgColor
+        line.fillColor = nil
+        line.lineWidth = 3 * (controller?.knobScale ?? 1)
+        line.lineCap = .round
+        line.lineDashPattern = [8, 6]
+        layer?.addSublayer(line)
+        rubber = line
+        portLayer?.removeFromSuperlayer()
+        portLayer = nil
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard endDrag != nil || dragFrom != nil else { return }
+        followPointer()
+        // At the edge of the screen the canvas comes along (0.4.486).
+        controller?.edgePan(windowPoint: event.locationInWindow) { [weak self] in self?.followPointer() }
+    }
+
+    /// The line in the hand, redrawn to where the pointer is now.
+    private func followPointer() {
+        guard let w = window else { return }
+        let p = convert(w.mouseLocationOutsideOfEventStream, from: nil)
+        if endDrag != nil { dragEnd(to: p) } else { dragLine(to: p) }
+    }
+
+    private func dragLine(to p: NSPoint) {
+        guard let from = dragFrom, let controller else { return }
+        let target = controller.nodeTarget(at: p, from: from.id)
+        let ok = target.map { controller.mayDock(from.id, $0.id) } ?? false
+        showTarget(ok ? target : nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let path = CGMutablePath()
+        path.move(to: from.point)
+        path.addLine(to: p)
+        rubber?.path = path
+        // Over a window it may link to, the line goes solid.
+        rubber?.lineDashPattern = ok ? nil : [8, 6]
+        rubber?.strokeColor = (target != nil && !ok ? Palette.ink.withAlphaComponent(0.35) : Self.blue).cgColor
+        CATransaction.commit()
+        NSCursor.pointingHand.set()
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        controller?.stopEdgePan()
+        if endDrag != nil { dropEnd(at: convert(event.locationInWindow, from: nil)); return }
+        guard let from = dragFrom, let controller else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        showTarget(nil)
+        dragFrom = nil
+        rubber?.removeFromSuperlayer()
+        rubber = nil
+        guard let target = controller.nodeTarget(at: p, from: from.id) else { return }
+        if controller.allLinks.contains(TerminalLink(a: from.id, b: target.id)) {
+            Toast.shared.show(L("Already linked"), kind: .info, duration: 2)
+        } else if controller.mayDock(from.id, target.id) {
+            controller.dock(from.id, target.id)
+        } else {
+            Toast.shared.show(controller.dockRefusal(from.id, target.id), kind: .error, duration: 3)
+        }
+        updatePort(at: p)
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if let link = routeLine(at: p) { showCut(for: link, at: p) } else { super.rightMouseDown(with: event) }
+    }
+
+    // MARK: Cutting a line (0.4.486)
+
+    /// A click on a Nodes line (either button) selects it and offers a cross
+    /// beside the pointer; the cross removes the link.
+    private var cut: (link: TerminalLink, layer: CALayer)?
+    var cutButtonPosition: CGPoint? { cut?.layer.position }
+    private var cutMonitor: Any?
+
+    private func routeLine(at p: NSPoint) -> TerminalLink? {
+        guard let controller, endDrag == nil, dragFrom == nil else { return nil }
+        let reach = 6 / max(controller.scrollView.magnification, 0.05)
+        // The drawn line, widened to the reach: no route is worked out again.
+        for link in controller.allLinks {
+            guard let g = drawn["r|" + link.a + "|" + link.b],
+                  let path = (g.sublayers?.first { $0.name == "line" } as? CAShapeLayer)?.path,
+                  path.boundingBoxOfPath.insetBy(dx: -reach, dy: -reach).contains(p) else { continue }
+            if path.copy(strokingWithWidth: reach * 2, lineCap: .round, lineJoin: .round, miterLimit: 1).contains(p) { return link }
+        }
+        return nil
+    }
+
+    private func showCut(for link: TerminalLink, at p: NSPoint) {
+        hideCut()
+        guard let controller else { return }
+        let k = controller.knobScale
+        let button = Self.makeKnob(fill: Self.blue, icon: Palette.onAccent)
+        button.sublayers?.first { $0.name == "link" }?.removeFromSuperlayer()
+        if let x = LucideLayer(name: "x", size: 18, lineWidth: 2.4) {
+            x.tint = Palette.onAccent.cgColor
+            x.position = CGPoint(x: Self.knobSize / 2, y: Self.knobSize / 2)
+            button.addSublayer(x)
+        }
+        button.zPosition = 12
+        // Beside the pointer, down and right, clear of the line.
+        let off = (Self.knobSize / 2 + 10) / max(controller.scrollView.magnification, 0.05)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        button.position = CGPoint(x: p.x + off, y: p.y + off)
+        button.transform = CATransform3DMakeScale(0.6 * k, 0.6 * k, 1)
+        button.opacity = 0
+        layer?.addSublayer(button)
+        if let g = drawn["r|" + link.a + "|" + link.b],
+           let line = g.sublayers?.first(where: { $0.name == "line" }) as? CAShapeLayer { line.lineWidth = 5 }
+        CATransaction.commit()
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.15)
+        button.transform = k > 1 ? CATransform3DMakeScale(k, k, 1) : CATransform3DIdentity
+        button.opacity = 1
+        CATransaction.commit()
+        cut = (link, button)
+        window?.invalidateCursorRects(for: self)
+        // Any other click or Esc lets the line go.
+        cutMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel, .magnify]) { [weak self] e in
+            guard let self, let cut = self.cut else { return e }
+            if e.type == .keyDown {
+                if e.keyCode == 53 { self.hideCut(); return nil }
+                if e.keyCode == 51 || e.keyCode == 117 { self.hideCut(); self.controller?.undock(cut.link); return nil }
+                return e
+            }
+            if e.type == .leftMouseDown || e.type == .rightMouseDown, e.window === self.window,
+               self.knobRect(cut.layer.position).contains(self.convert(e.locationInWindow, from: nil)) { return e }
+            self.hideCut()
+            return e
+        }
+    }
+
+    private func hideCut() {
+        if let m = cutMonitor { NSEvent.removeMonitor(m); cutMonitor = nil }
+        guard let cut else { return }
+        self.cut = nil
+        cut.layer.removeFromSuperlayer()
+        if let g = drawn["r|" + cut.link.a + "|" + cut.link.b],
+           let line = g.sublayers?.first(where: { $0.name == "line" }) as? CAShapeLayer { line.lineWidth = 3 }
+        window?.invalidateCursorRects(for: self)
+    }
+
+    // MARK: Line ends (0.4.486)
+
+    /// An end of a Nodes line: grows under the pointer, gives a little when
+    /// pressed, and carries its side of the link to another window.
+    private struct RouteEnd {
+        let link: TerminalLink
+        /// The end at `link.a` (the line's first point).
+        let atA: Bool
+        let point: CGPoint
+        let layer: CALayer
+    }
+
+    private weak var hoveredEnd: CALayer?
+    private var endDrag: (end: RouteEnd, fixed: (id: String, point: CGPoint), dot: CALayer)?
+    private var targetLayer: CALayer?
+
+    private func endRect(_ p: CGPoint) -> NSRect {
+        let s = 26 * (controller?.knobScale ?? 1)
+        return NSRect(x: p.x - s / 2, y: p.y - s / 2, width: s, height: s)
+    }
+
+    private func routeEnds() -> [RouteEnd] {
+        guard let controller else { return [] }
+        var out: [RouteEnd] = []
+        for link in controller.allLinks {
+            guard let g = drawn["r|" + link.a + "|" + link.b] else { continue }
+            for l in g.sublayers ?? [] where l.name == "end1" || l.name == "end2" {
+                out.append(RouteEnd(link: link, atA: l.name == "end1", point: l.position, layer: l))
+            }
+        }
+        return out
+    }
+
+    private func routeEnd(at p: NSPoint) -> RouteEnd? {
+        guard endDrag == nil, dragFrom == nil else { return nil }
+        return routeEnds().filter { endRect($0.point).contains(p) }
+            .min { hypot($0.point.x - p.x, $0.point.y - p.y) < hypot($1.point.x - p.x, $1.point.y - p.y) }
+    }
+
+    static let endHover: CGFloat = 1.8, endPressed: CGFloat = 1.4
+
+    private func scaleEnd(_ l: CALayer?, _ k: CGFloat) {
+        guard let l else { return }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.15)
+        let s = k * (controller?.knobScale ?? 1)
+        l.transform = k == 1 ? CATransform3DIdentity : CATransform3DMakeScale(s, s, 1)
+        CATransaction.commit()
+    }
+
+    private func updateEndHover(at p: NSPoint) {
+        guard endDrag == nil else { return }
+        let end = overKnob(p) ? nil : routeEnd(at: p)?.layer
+        guard end !== hoveredEnd else { return }
+        scaleEnd(hoveredEnd, 1)
+        hoveredEnd = end
+        scaleEnd(end, Self.endHover)
+    }
+
+    private func beginEndDrag(_ end: RouteEnd, at p: NSPoint) {
+        guard let controller, let route = controller.route(of: end.link) else { return }
+        let fixedId = end.atA ? end.link.b : end.link.a
+        let fixedPoint = end.atA ? route.points[route.points.count - 1] : route.points[0]
+        // The end in the hand: the pressed size, following the pointer.
+        let dot = CALayer()
+        dot.bounds = end.layer.bounds
+        dot.cornerRadius = end.layer.cornerRadius
+        dot.backgroundColor = Self.blue.cgColor
+        let s = Self.endPressed * controller.knobScale
+        let line = CAShapeLayer()
+        line.strokeColor = Self.blue.cgColor
+        line.fillColor = nil
+        line.lineWidth = 3 * controller.knobScale
+        line.lineCap = .round
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dot.position = end.point
+        dot.transform = CATransform3DMakeScale(Self.endHover * controller.knobScale, Self.endHover * controller.knobScale, 1)
+        if let g = drawn["r|" + end.link.a + "|" + end.link.b] { g.opacity = 0.3; Self.knob(of: g)?.opacity = 0.3 }
+        dot.zPosition = 11
+        layer?.addSublayer(line)
+        layer?.addSublayer(dot)
+        CATransaction.commit()
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.12)
+        dot.transform = CATransform3DMakeScale(s, s, 1)
+        CATransaction.commit()
+        rubber = line
+        endDrag = (end, (fixedId, fixedPoint), dot)
+        hoveredEnd = nil
+        dragEnd(to: p)
+    }
+
+    /// The window an end may go to: any but its fixed partner that may dock
+    /// with it, and the window it came from (dropping there changes nothing).
+    private func endTarget(at p: NSPoint) -> (window: CanvasWindowView?, ok: Bool) {
+        guard let controller, let drag = endDrag else { return (nil, false) }
+        guard let t = controller.nodeTarget(at: p, from: drag.fixed.id) else { return (nil, false) }
+        let came = drag.end.atA ? drag.end.link.a : drag.end.link.b
+        return (t, t.id == came || controller.mayDock(drag.fixed.id, t.id))
+    }
+
+    private func dragEnd(to p: NSPoint) {
+        guard let drag = endDrag else { return }
+        let target = endTarget(at: p)
+        showTarget(target.ok ? target.window : nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let path = CGMutablePath()
+        path.move(to: drag.fixed.point)
+        path.addLine(to: p)
+        rubber?.path = path
+        // Over nothing the line goes red: let go there, it is removed (0.4.486).
+        let color = target.window == nil ? Palette.close : (target.ok ? Self.blue : Palette.ink.withAlphaComponent(0.35))
+        rubber?.lineDashPattern = target.window != nil && !target.ok ? [8, 6] : nil
+        rubber?.strokeColor = color.cgColor
+        drag.dot.backgroundColor = color.cgColor
+        drag.dot.position = p
+        CATransaction.commit()
+        NSCursor.closedHand.set()
+    }
+
+    private func dropEnd(at p: NSPoint) {
+        guard let drag = endDrag, let controller else { return }
+        let target = endTarget(at: p)
+        endDrag = nil
+        showTarget(nil)
+        rubber?.removeFromSuperlayer()
+        rubber = nil
+        drag.dot.removeFromSuperlayer()
+        if let g = drawn["r|" + drag.end.link.a + "|" + drag.end.link.b] { g.opacity = 1; Self.knob(of: g)?.opacity = 1 }
+        let came = drag.end.atA ? drag.end.link.a : drag.end.link.b
+        if target.window == nil {
+            Log.info("link", "line end let go over nothing: link removed")
+            controller.undock(drag.end.link)
+        } else if let t = target.window, t.id != came {
+            if controller.allLinks.contains(TerminalLink(a: drag.fixed.id, b: t.id)) {
+                Toast.shared.show(L("Already linked"), kind: .info, duration: 2)
+            } else if target.ok {
+                Log.info("link", "line end moved from \(came.prefix(8)) to \(t.id.prefix(8))")
+                controller.undock(drag.end.link)
+                controller.dock(drag.fixed.id, t.id)
+            } else {
+                Toast.shared.show(controller.dockRefusal(drag.fixed.id, t.id), kind: .error, duration: 3)
+            }
+        }
+        refresh()
+        updateEndHover(at: p)
+        window?.invalidateCursorRects(for: self)
+    }
+
+    /// The window a line would go to, tinted in the dock's colour.
+    private func showTarget(_ w: CanvasWindowView?) {
+        guard let w else {
+            targetLayer?.removeFromSuperlayer()
+            targetLayer = nil
+            return
+        }
+        let t = targetLayer ?? {
+            let l = CALayer()
+            l.cornerRadius = Theme.windowCornerRadius
+            l.backgroundColor = Self.blue.withAlphaComponent(0.14).cgColor
+            l.borderColor = Self.blue.cgColor
+            layer?.insertSublayer(l, at: 0)
+            targetLayer = l
+            return l
+        }()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        t.borderWidth = 3 * (controller?.knobScale ?? 1)
+        t.frame = w.frame
+        CATransaction.commit()
+    }
+
+    /// A small round port with a plus, in the dock's colour.
+    static func makePort() -> CALayer {
+        let s = portSize
+        let port = CALayer()
+        port.bounds = NSRect(x: 0, y: 0, width: s, height: s)
+        port.cornerRadius = s / 2
+        port.backgroundColor = blue.cgColor
+        port.shadowColor = Palette.shade.cgColor
+        port.shadowOpacity = 0.35
+        port.shadowRadius = 4
+        port.shadowOffset = .zero
+        if let plus = LucideLayer(name: "plus", size: 14, lineWidth: 2.6) {
+            plus.tint = Palette.onAccent.cgColor
+            plus.position = CGPoint(x: s / 2, y: s / 2)
+            port.addSublayer(plus)
+        }
+        return port
+    }
+
+    /// Sublayers by name: "line", "end1", "end2", "knob".
+    private static func makeRoute() -> CALayer {
+        let g = CALayer()
+        let line = CAShapeLayer()
+        line.name = "line"
+        line.fillColor = nil
+        line.lineWidth = 3
+        line.lineCap = .round
+        line.lineJoin = .round
+        g.addSublayer(line)
+        for name in ["end1", "end2"] {
+            let dot = CALayer()
+            dot.name = name
+            dot.bounds = NSRect(x: 0, y: 0, width: 10, height: 10)
+            dot.cornerRadius = 5
+            g.addSublayer(dot)
+        }
+        let knob = makeKnob(fill: blue, icon: Palette.onAccent)
+        knob.name = "knob"
+        let moon: CALayer
+        if let lucide = LucideLayer(name: "moon", size: 18, lineWidth: 2.2) {
+            lucide.tint = moonBlue.cgColor
+            lucide.position = CGPoint(x: Self.knobSize / 2, y: Self.knobSize / 2)
+            moon = lucide
+        } else {
+            moon = iconLayer(moonPath(), color: moonBlue, name: "moon")
+        }
+        moon.name = "moon"
+        moon.isHidden = true
+        knob.addSublayer(moon)
+        g.addSublayer(knob)
+        return g
+    }
+
+    private func layoutRoute(_ g: CALayer, route: NodeRoute, asleep: Bool) {
+        let color = asleep ? Self.blue.withAlphaComponent(0.55) : Self.blue
+        for l in (g.sublayers ?? []) + [Self.knob(of: g)].compactMap({ $0 }) {
+            switch l.name {
+            case "line":
+                guard let line = l as? CAShapeLayer else { continue }
+                line.path = route.path
+                line.strokeColor = color.cgColor
+                line.lineDashPattern = asleep ? [6, 5] : nil
+            case "end1", "end2":
+                l.position = l.name == "end1" ? route.points[0] : route.points[route.points.count - 1]
+                l.backgroundColor = color.cgColor
+            case "knob":
+                l.position = route.knob
+                l.setValue(asleep, forKey: "asleep")
+                l.sublayers?.first { $0.name == "link" }?.isHidden = asleep
+                l.sublayers?.first { $0.name == "moon" }?.isHidden = !asleep
+                if l !== hovered { l.backgroundColor = (asleep ? Self.sleepFill : Self.blue).cgColor }
+            default: break
+            }
+        }
+    }
+
     /// A 24-unit icon path stroked in the middle of a knob.
     static func iconLayer(_ path: CGPath, color: NSColor, name: String) -> CAShapeLayer {
         let s = knobSize
@@ -468,7 +1103,7 @@ extension CanvasViewController {
             return w.remoteClaude || w.hookDriven || w.remoteCodex || seen == "codex" || seen == "agy"
         }
         guard w.kind == .terminal, let pane = w.contentPane as? TerminalPane else { return false }
-        return pane.runsClaude || pane.runsCodex || pane.runsAgy
+        return pane.runsClaude || pane.runsCodex || pane.runsAgy || pane.serverClaude
             || pane.simple?.lastAgent == "codex" || pane.simple?.lastAgent == "agy"
     }
 
@@ -485,6 +1120,15 @@ extension CanvasViewController {
     func linkCandidateSeam(_ a: String, _ b: String) -> LinkSeam? {
         guard let wa = linkable(a), let wb = linkable(b), mayDock(wa, wb) else { return nil }
         return LinkSeam.between(wa.frame, wb.frame)
+    }
+
+    /// Why two windows do not link, in a few words (0.4.486: the toast with
+    /// every rule ran across the screen).
+    func dockRefusal(_ a: String, _ b: String) -> String {
+        let ws = [a, b].compactMap { id in canvasWindows.first { $0.id == id } }
+        if ws.contains(where: { $0.seamSleeps }) { return L("A sleeping window does not link") }
+        if ws.count == 2, ws.allSatisfy({ $0.kind == .note }) { return L("Two notes do not link") }
+        return L("A note links only to Claude or Codex")
     }
 
     /// Whether these two may dock at all, wherever they stand (0.4.143:
@@ -528,6 +1172,9 @@ extension CanvasViewController {
     /// low-detail zoom (50%), and on a 13-inch screen with six windows the
     /// canvas sits around 44%: a tester could not dock at all.
     static let dockMinZoom: CGFloat = 0.3
+    /// Nodes' plus shows much further out (0.4.486): with many windows the
+    /// far end of a line is only on screen when zoomed out.
+    static let nodeMinZoom: CGFloat = 0.1
 
     /// How much the dock knob grows so it stays at least 24 pt on screen.
     var knobScale: CGFloat {
@@ -560,22 +1207,89 @@ extension CanvasViewController {
         return nil
     }
 
-    func link(_ a: String, _ b: String) {
+    /// `toast`: false when the person who docked sits at the other Mac
+    /// (its own toast says it there).
+    func link(_ a: String, _ b: String, toast: Bool = true) {
         // Other links of these windows stay (0.4.121): one terminal can be
         // docked to a note and to another terminal at once.
         guard !links.contains(TerminalLink(a: a, b: b)) else { return }
         links.append(TerminalLink(a: a, b: b))
         Log.info("link", "\(a.prefix(8)) <-> \(b.prefix(8))")
-        let note = [a, b].contains { id in canvasWindows.first { $0.id == id }?.kind == .note }
-        Telemetry.shared.track(note ? "note_link" : "terminal_link")
-        Toast.shared.show(note ? "Docked: this Claude now follows the note" : "Linked: ask either Claude to read or prompt the other", kind: .success, duration: 3)
+        let pair = [a, b].compactMap { id in canvasWindows.first { $0.id == id } }
+        Telemetry.shared.track(pair.contains { $0.kind == .note } ? "note_link" : "terminal_link")
+        if toast { Toast.shared.show(dockWords(pair), kind: .success, duration: 3, glyph: .link) }
         linksChanged()
     }
 
-    func unlink(_ link: TerminalLink) {
+    /// What a new dock gives, by what stands on its sides: the toast spoke of
+    /// Claude following the note for a Codex too, and for a note of the
+    /// person's own, which an agent only reads.
+    func dockWords(_ pair: [CanvasWindowView]) -> String {
+        let note = pair.first { $0.kind == .note }?.contentPane as? NotePane
+        return Self.dockWords(agents: pair.compactMap(dockedAgent),
+                              ownNote: note.map { !$0.agentNote && !Self.isEmptyNote($0.text) })
+    }
+
+    /// `ownNote`: nil without a note in the pair, true when the person wrote it.
+    static func dockWords(agents: [String], ownNote: Bool?) -> String {
+        if let ownNote {
+            let who = agents.first ?? L("The agent")
+            return ownNote ? L("%@ reads this note", who) : L("%@ follows this note", who)
+        }
+        switch agents.count {
+        case 2: return L("Terminals linked")
+        case 1: return L("Linked to %@", agents[0])
+        default: return L("Terminals linked")
+        }
+    }
+
+    /// The agent in a terminal, by name; nil for a shell and for a note.
+    private func dockedAgent(_ w: CanvasWindowView) -> String? {
+        guard w.kind != .note, isLocalClaude(w) || followsNotes(w) else { return nil }
+        let pane = w.contentPane as? TerminalPane
+        let seen = pane?.simple?.lastAgent ?? (w.contentPane as? RemoteTerminalPane)?.simple?.lastAgent
+        if isLocalClaude(w) || w.remoteClaude { return "Claude" }
+        if w.remoteCodex || pane?.runsCodex == true || seen == "codex" { return "Codex" }
+        if pane?.runsAgy == true || seen == "agy" { return "Gemini" }
+        return "Claude"
+    }
+
+    func unlink(_ link: TerminalLink, toast: Bool = true) {
+        let had = links.contains(link)
+        let pair = [link.a, link.b].compactMap { id in canvasWindows.first { $0.id == id } }
         links.removeAll { $0 == link }
         Log.info("link", "\(link.a.prefix(8)) x \(link.b.prefix(8))")
+        // Undocking said nothing (0.4.498): a pair coming apart now gets its
+        // short toast too, like a dock.
+        if had, toast { Toast.shared.show(undockWords(pair), kind: .info, duration: 3, glyph: .unlink) }
         linksChanged()
+    }
+
+    func undockWords(_ pair: [CanvasWindowView]) -> String {
+        Self.undockWords(agents: pair.compactMap(dockedAgent), note: pair.contains { $0.kind == .note })
+    }
+
+    static func undockWords(agents: [String], note: Bool) -> String {
+        if note { return L("Note undocked") }
+        return agents.count == 1 ? L("Unlinked from %@", agents[0]) : L("Terminals unlinked")
+    }
+
+    /// A dock or undock asked of the other Mac shows its toast here, where
+    /// the person clicked, once the other Mac's pairs come back with it.
+    func toastAskedDocks(before: [TerminalLink], now: [TerminalLink], at time: Date = Date()) {
+        askedDocks.removeAll { time.timeIntervalSince($0.at) > 15 }
+        askedDocks.removeAll { asked in
+            let pair = [asked.link.a, asked.link.b].compactMap { id in canvasWindows.first { $0.id == id } }
+            if asked.docks, now.contains(asked.link), !before.contains(asked.link) {
+                Toast.shared.show(dockWords(pair), kind: .success, duration: 3, glyph: .link)
+                return true
+            }
+            if !asked.docks, before.contains(asked.link), !now.contains(asked.link) {
+                Toast.shared.show(undockWords(pair), kind: .info, duration: 3, glyph: .unlink)
+                return true
+            }
+            return false
+        }
     }
 
     func linksChanged() {
@@ -592,7 +1306,9 @@ extension CanvasViewController {
     /// The mirrored Mac's docked pairs, in mirror window ids.
     func setRemoteLinks(_ pairs: [TerminalLink]) {
         guard pairs != remoteLinks else { return }
+        let before = remoteLinks
         remoteLinks = pairs
+        toastAskedDocks(before: before, now: pairs)
         syncLinkedFlags()
         linkLayer.refresh()
     }
@@ -602,7 +1318,7 @@ extension CanvasViewController {
     func dock(_ a: String, _ b: String) {
         let wa = canvasWindows.first { $0.id == a }, wb = canvasWindows.first { $0.id == b }
         if let wa, let wb, wa.isMirror && wb.isMirror {
-            RemoteClient.shared.requestLink(wa, wb)
+            if RemoteClient.shared.requestLink(wa, wb) { askedDocks.append((TerminalLink(a: a, b: b), true, Date())) }
         } else {
             // Here, or one here and one of the other Mac: the link lives here
             // and `linksChanged` tells the other Mac about a cross one.
@@ -611,7 +1327,9 @@ extension CanvasViewController {
     }
 
     func undock(_ l: TerminalLink) {
-        if remoteLinks.contains(l) { RemoteClient.shared.requestUnlink(l) } else { unlink(l) }
+        if remoteLinks.contains(l) {
+            if RemoteClient.shared.requestUnlink(l) { askedDocks.append((l, false, Date())) }
+        } else { unlink(l) }
     }
 
     /// The other Mac docked one of its terminals to one here, or undid it.
@@ -647,6 +1365,7 @@ extension CanvasViewController {
         let before = links.count
         let ids = Set(canvasWindows.map(\.id))
         var away: [TerminalLink] = []
+        var settling = false
         links.removeAll { link in
             guard ids.contains(link.a), ids.contains(link.b) else {
                 // A window of the other Mac is away (its restart, a reconnect,
@@ -655,8 +1374,20 @@ extension CanvasViewController {
                 if [link.a, link.b].allSatisfy({ ids.contains($0) || $0.hasPrefix("mirror-") }) { away.append(link) }
                 return true
             }
-            return seam(of: link) == nil
+            // Nodes: a link holds wherever its windows stand. Default: a pair
+            // apart is over, whoever moved (22.12: a window of the other Mac
+            // went back by a late snapshot, no move here, and the pair stayed
+            // as a line). A window still on its way waits for the next check.
+            guard !DockMode.isNodes, !regapping, !regapAnimating, seam(of: link) == nil else { return false }
+            let pair = canvasWindows.filter { $0.id == link.a || $0.id == link.b }
+            if pair.contains(where: { $0.isBeingDragged || $0.isRemotelyDragged || $0.remoteMovedAt.map { Date().timeIntervalSince($0) < 1.5 } == true }) {
+                settling = true
+                return false
+            }
+            return true
         }
+        movedLinkWindows = []
+        if settling { DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { [weak self] in self?.scheduleLinkValidation() } }
         for l in away where !dormantLinks.contains(where: { $0.link == l }) {
             dormantLinks.append((l, Date()))
             Log.info("link", "\(l.a.prefix(8)) <-> \(l.b.prefix(8)) waits for the other Mac's window")
@@ -745,17 +1476,19 @@ extension CanvasViewController {
 
     /// What a linked Claude is told before each prompt (sync hook): who its
     /// partner is and the commands that reach it. Nil when not linked.
-    func linkContext(for id: String, rewake: Bool = false) -> String? {
+    func linkContext(for id: String, rewake: Bool = false, prompt: String? = nil) -> String? {
         guard let window = canvasWindows.first(where: { $0.id == id }), window.kind == .terminal else { return nil }
         var parts: [String] = []
         // Reply's quote of the prompt just sent (0.4.419): Claude reads the
         // words the person answers, and its file keeps them for the simple view.
-        if let words = (window.contentPane as? TerminalPane)?.simple?.takeSentQuote() {
+        if let words = (window.contentPane as? TerminalPane)?.simple?.takeSentQuote(prompt: prompt) {
             parts.append(ReplyQuote.context(words))
         }
         let terms = partners(of: id).filter { $0.kind == .terminal || $0.kind == .remote }
         var names: [String] = []
+        var elsewhere = false
         if let cross = crossPartners[id] {
+            elsewhere = true
             names.append("\"\(cross.title.isEmpty ? "terminal" : cross.title)\" (\(cross.hooked ? "a Claude Code agent" : "a terminal") on the Mac \"\(cross.mac)\": it can reach you the same way)")
         }
         if !terms.isEmpty || !names.isEmpty {
@@ -765,6 +1498,7 @@ extension CanvasViewController {
             names += terms.map { t -> String in
                 let name = "\"\(t.title.isEmpty ? "terminal" : t.title)\""
                 if t.kind == .remote {
+                    elsewhere = true
                     return name + " (\(t.hookDriven || t.remoteClaude ? "a Claude Code agent" : "a terminal") on the Mac \"\(t.hostBadge ?? "connected to this one")\")"
                 }
                 if isLocalClaude(t) { return name + " (another Claude Code agent on this Mac)" }
@@ -783,11 +1517,27 @@ extension CanvasViewController {
             Qeepl: this terminal is linked to \(count == 1 ? "a neighbouring terminal" : "neighbouring terminals") \(names.joined(separator: ", ")). \
             Use \(count == 1 ? "it" : "them") only when the user asks to involve the other side. \
             `qeeplctl partner read [N]` prints its recent conversation (a Claude here) or its screen (anything else) and state; \
-            `qeeplctl partner say "<text>"` types it there and presses Enter, add `--wait` to block until it answers (a Claude: its next turn; anything else: its output goes quiet) and print the answer.\(count > 1 ? " With several, name one: `--to \"<title>\"`." : "")
+            `qeeplctl partner say "<text>"` types it there and presses Enter, add `--wait` to block until it answers (a Claude: its next turn; anything else: its output goes quiet) and print the answer.\(count > 1 ? " With several, name one: `--to \"<title>\"`." : "") \
+            \(Self.partnerRules(otherMac: elsewhere ? RemoteClient.shared.hostLoad?.host ?? "" : nil))
             """)
         }
         if let note = noteLinkContext(for: id, rewake: rewake) { parts.append(note) }
+        if let prompt, TelegramText.isFromPhone(prompt) { parts.append(TelegramText.phoneRules) }
         return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
+    /// How agents work across a link (0.4.498): every exchange costs both sides,
+    /// so it is settled in one; files of the other Mac are read where they are.
+    /// `otherMac`: nil with no partner there, else its ssh address ("" unknown).
+    static func partnerRules(otherMac: String?) -> String {
+        var rules = "Each exchange costs both sides tokens: hand over a whole task at once (what to do, which files, what counts as done) and answer it in full; "
+            + "no back-and-forth over small things, and a disputed point goes to the person (a poll in the note), not into another round between you."
+        if let otherMac {
+            let ssh = otherMac.isEmpty ? "over ssh" : "over ssh (`ssh \(otherMac) 'cat <path>'`)"
+            rules += " Files of the other Mac stay there: read them where they are \(ssh), do not copy them over; "
+                + "send a file only for an answer too long for the screen."
+        }
+        return rules
     }
 
     /// The other Mac's terminal docked to `id`, when it is the one meant: no
@@ -996,9 +1746,21 @@ enum ClaudeTranscript {
         /// it stopped on are said to the person.
         var mark: Mark?
         enum Mark: String { case tool, stop }
+        /// Claude Code's own line about the session (`ClaudeEvents`, 12.12):
+        /// its mark ("⏺", "∷", "※"), the line itself in `text`.
+        var event: String?
+        /// The event wakes Claude (a background command finished): what
+        /// Claude says next is its turn.
+        var wakes = false
         /// With a tool's mark: what Claude does with it, in a few words
         /// ("Run the full test suite", "Edit SimpleView.swift").
         var doing: String?
+        /// With a tool's mark: the call starts one of Claude's agents (the
+        /// Agent or Task tool, 12.12): its line stays in sight.
+        var agentCall = false
+        /// With a tool's mark: the call runs a workflow of Claude's (its
+        /// orchestration, 12.12): its line stays in sight, `doing` its words.
+        var workflowCall = false
         /// Claude's question to the person (AskUserQuestion), whole: its
         /// header and words, as the screen may not show them.
         var question = false
@@ -1067,8 +1829,8 @@ enum ClaudeTranscript {
         var pictures: [String] = []
         if let s = msg["content"] as? String { text = s }
         else if let parts = msg["content"] as? [[String: Any]] {
-            text = parts.compactMap { $0["type"] as? String == "text" ? $0["text"] as? String : nil }
-                .joined(separator: "\n")
+            let claudes = type == "assistant" && (msg["model"] as? String)?.contains("claude") == true
+            text = parts.compactMap { words(ofBlock: $0, claudes: claudes) }.joined(separator: "\n")
             if images, type == "user" { pictures = imageKeys(parts) }
         }
         if type == "user", let local = command(in: text, at: at) { return local }
@@ -1080,6 +1842,40 @@ enum ClaudeTranscript {
         var m = Message(user: type == "user", text: said, at: at, images: pictures)
         if type == "user" { m.parent = obj["parentUuid"] as? String }
         return m
+    }
+
+    /// The words of one block of a message. What Claude says between its tool
+    /// calls comes as plain text or, since Claude Code 2.1.3xx, as a
+    /// "thinking" block with words in it; its screen prints both as "⏺ …",
+    /// and the simple view knew only the first: an answer to the person's
+    /// question, given while Claude worked, showed nowhere at all (0.4.450).
+    /// Claude's own reasoning comes with an empty block. Another model behind
+    /// Claude Code (`claudes` false) does put its reasoning there.
+    /// A kind of block not known here still shows its words, and is reported.
+    static func words(ofBlock block: [String: Any], claudes: Bool) -> String? {
+        let type = block["type"] as? String ?? ""
+        switch type {
+        case "text": return block["text"] as? String
+        case "thinking":
+            guard claudes, let said = (block["thinking"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !said.isEmpty else { return nil }
+            return said
+        default:
+            guard !quietBlocks.contains(type), !type.hasSuffix("tool_use"), !type.hasSuffix("tool_result") else { return nil }
+            reportBlock(type)
+            return claudes ? block["text"] as? String : nil
+        }
+    }
+
+    private static let quietBlocks: Set<String> = ["", "redacted_thinking", "image", "document", "fallback"]
+    private static let blockLock = NSLock()
+    nonisolated(unsafe) private static var reportedBlocks: Set<String> = []
+
+    /// Once per kind: a new Claude Code writes something Qeepl has not seen.
+    private static func reportBlock(_ type: String) {
+        blockLock.lock()
+        let new = reportedBlocks.insert(type).inserted
+        blockLock.unlock()
+        if new { Log.error("simple", "Claude's file has a block of a new kind: \(type.prefix(40))") }
     }
 
     static func isNoResponse(_ text: String) -> Bool {

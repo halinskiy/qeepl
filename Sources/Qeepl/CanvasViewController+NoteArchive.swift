@@ -20,9 +20,7 @@ extension CanvasViewController {
         w.layoutSubtreeIfNeeded()
         notePicker.host = w
         let c = Theme.noteColor(pane.colorId)
-        notePicker.open(notes: archived, dark: NotePane.darkNotes,
-                        maxRows: Int((pane.bounds.height - NoteArchivePicker.chromeHeight) / NoteArchivePicker.rowHeight),
-                        embeddedIn: c.background)
+        notePicker.open(notes: archived, dark: NotePane.darkNotes, background: c.background)
         notePicker.frame = pane.bounds
         notePicker.autoresizingMask = [.width, .height]
         pane.addSubview(notePicker, positioned: .above, relativeTo: nil)
@@ -35,9 +33,6 @@ extension CanvasViewController {
     var allArchivedNotes: [ArchivedNote] {
         (NoteArchive.shared.notes + noteSync.peerArchive).sorted { $0.created > $1.created }
     }
-
-    /// The picker fills its note; the note's own resize carries it.
-    func layoutNotePicker() {}
 
     func finishNotePicker(_ choice: NoteArchivePicker.Choice) {
         let host = notePicker.host

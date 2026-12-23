@@ -8,7 +8,6 @@ import AppKit
 /// drawing them) and the canvas no longer passes clicks through.
 enum CanvasBackgroundAppearance {
     static let key = "canvas.backgroundBlur"
-    static let names = ["Off", "Light", "Medium", "Strong", "Solid"]
     static let solid = 4
     /// Black tint over the HUD material per level (Solid has no material).
     static let tints: [CGFloat] = [0, 0.12, 0.32, 0.55, 0]

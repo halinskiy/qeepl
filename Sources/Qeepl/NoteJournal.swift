@@ -460,14 +460,6 @@ final class NoteJournal {
         scheduleBasesSave()
     }
 
-    func forget(note id: String) {
-        if confirmed.removeValue(forKey: id) != nil, let data = try? JSONEncoder().encode(confirmed) {
-            try? data.write(to: confirmedURL, options: .atomic)
-        }
-        guard bases.removeValue(forKey: id) != nil else { return }
-        scheduleBasesSave()
-    }
-
     /// For a writer with no base: the agent-written version closest to its
     /// new text, which is most likely the copy it worked from.
     func closestAgentVersion(note id: String, to incoming: String) -> String? {

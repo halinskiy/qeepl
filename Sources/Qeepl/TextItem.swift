@@ -61,17 +61,12 @@ final class CanvasTextItem: NSView, NSTextViewDelegate {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
         textView.font = Self.font()
-        textView.textColor = Theme.terminalForeground
-        textView.insertionPointColor = Theme.accent
         textView.textContainerInset = .zero
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = true
         textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.size = NSSize(width: 100_000, height: 100_000)
-        textView.typingAttributes = [
-            .font: Self.font(),
-            .foregroundColor: Theme.terminalForeground,
-        ]
+        takeInk()
         textView.delegate = self
         textView.string = text
         textView.frame = NSRect(x: Self.padding, y: Self.padding, width: 10, height: 10)
@@ -80,6 +75,14 @@ final class CanvasTextItem: NSView, NSTextViewDelegate {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    /// Light words on a dark canvas, dark ones on a light ground (Wallpaper).
+    func takeInk() {
+        let ink = Wallpaper.isLight ? Palette.lightInk : Theme.terminalForeground
+        textView.textColor = ink
+        textView.insertionPointColor = Wallpaper.isLight ? ink : Theme.accent
+        textView.typingAttributes = [.font: Self.font(), .foregroundColor: ink]
+    }
 
     /// Capped undo, same as notes: unlimited is the NSTextView default.
     private let itemUndoManager: UndoManager = {

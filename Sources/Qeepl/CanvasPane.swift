@@ -27,6 +27,9 @@ extension RemoteTerminalPane: CanvasPane {
 extension NotePane: CanvasPane {
     /// The new-note picker while it is open in this note (0.4.160).
     var focusTarget: NSView {
-        subviews.lazy.compactMap { $0 as? NoteArchivePicker }.first { $0.isOpen }?.field ?? textView
+        if let picker = subviews.lazy.compactMap({ $0 as? NoteArchivePicker }).first(where: { $0.isOpen }) { return picker.field }
+        // The text under a board is out of sight: the keyboard goes to the board.
+        if boardShown, let board { return board.keyTarget }
+        return textView
     }
 }

@@ -4,7 +4,8 @@ import AppKit
 /// notes.example.workers.dev as one readable sheet (another app's share
 /// look) and copies the link. While shared, edits reach the link by
 /// themselves; Stop Sharing takes the page down. The worker lives in
-/// `share-worker/`.
+/// `share-worker/`. It tells of comments and viewers over one line that is
+/// open only while something is shared (0.4.471): no asking by the clock.
 @MainActor
 final class NoteShare {
     static let shared = NoteShare()
@@ -61,8 +62,6 @@ final class NoteShare {
     /// Writes comments into the note (set by the canvas); returns the ids
     /// it placed. Nil means the note is not on the canvas right now.
     var onComments: ((_ noteID: String, _ comments: [Comment]) -> [String]?)?
-    var pollInterval: TimeInterval = 15
-    private var pollTimer: Timer?
     private var polling = false
     /// Comment ids already in a note, waiting for the next PUT to ack them.
     private var unacked: [String: Set<String>] = [:]
@@ -72,13 +71,76 @@ final class NoteShare {
         set { UserDefaults.standard.set(Array(newValue.suffix(3000)), forKey: Self.importedKey) }
     }
 
-    /// Checks shared notes for new comments every 15 s.
-    func startPolling() {
-        guard isAvailable, pollTimer == nil else { return }
-        pollTimer = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.pollComments() }
+    // MARK: - The line to the worker (0.4.471)
+
+    /// An older worker on someone's own account has no such line: asked by
+    /// the clock until it is updated, rarely.
+    static let askEvery: TimeInterval = 300
+    var makeSocket: ((URLRequest) -> CanvasShareSocket)?
+    private(set) var link: WorkerLink?
+    private var asking: Timer?
+
+    /// Open exactly while this Mac has something shared. A test copy has the
+    /// same settings as the real Qeepl and stays silent.
+    func listen() {
+        guard isAvailable, !shares.isEmpty, makeSocket != nil || ProcessInfo.processInfo.environment["QEEPL_SUPPORT_DIR"] == nil else {
+            link?.stop()
+            link = nil
+            asking?.invalidate()
+            asking = nil
+            return
         }
-        startPresencePolling()
+        guard link == nil else { return }
+        let l = WorkerLink("notes") { [weak self] in
+            guard let self, var r = try? self.request(path: "/api/mac?mac=" + Self.macID), let url = r.url,
+                  var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+            parts.scheme = parts.scheme == "http" ? "ws" : "wss"
+            r.url = parts.url
+            return r
+        }
+        if let makeSocket { l.makeSocket = makeSocket }
+        // What came while there was no line.
+        l.onUp = { [weak self] _ in
+            self?.asking?.invalidate()
+            self?.asking = nil
+            self?.ask()
+        }
+        l.onMessage = { [weak self] m in self?.heard(m) }
+        l.onMissing = { [weak self] in
+            guard let self, self.asking == nil else { return }
+            self.ask()
+            self.asking = Timer.scheduledTimer(withTimeInterval: Self.askEvery, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.ask() }
+            }
+        }
+        link = l
+        l.start()
+    }
+
+    private func ask() {
+        Task { @MainActor in
+            await pollComments()
+            await pollPresence()
+        }
+    }
+
+    /// Every Mac with the key hears of every note: only this one's count.
+    func heard(_ m: [String: Any]) {
+        guard let id = m["id"] as? String, let noteID = shares.first(where: { $0.value == id })?.key else { return }
+        switch m["t"] as? String {
+        case "comment": if let c = (m["comment"] as? [String: Any]).flatMap(Self.comment) { take([c], noteID: noteID) }
+        case "viewers": onViewers?(noteID, Self.viewers(m))
+        default: break
+        }
+    }
+
+    /// Tells the room which line is this Mac's, so a new one replaces it.
+    private static var macID: String {
+        let key = "notes.macID"
+        if let id = UserDefaults.standard.string(forKey: key) { return id }
+        let id = UUID().uuidString
+        UserDefaults.standard.set(id, forKey: key)
+        return id
     }
 
     // MARK: - Who has the page open (0.4.109)
@@ -90,40 +152,27 @@ final class NoteShare {
     }
 
     var onViewers: ((_ noteID: String, _ viewers: [Viewer]) -> Void)?
-    private var presenceTimer: Timer?
-    private var lastPresencePoll = Date.distantPast
     private var pollingPresence = false
 
-    func startPresencePolling() {
-        guard isAvailable, presenceTimer == nil else { return }
-        presenceTimer = Timer.scheduledTimer(withTimeInterval: 8, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.pollPresence() }
+    private static func viewers(_ obj: [String: Any]) -> [Viewer] {
+        ((obj["viewers"] as? [[String: Any]]) ?? []).compactMap { v in
+            guard let id = v["id"] as? String else { return nil }
+            return Viewer(id: id, active: (v["active"] as? Bool) ?? false)
         }
     }
 
-    /// Every 8 s while a Qeepl window is on screen (in front or not: the
-    /// person watches the note while the browser is in front), once a
-    /// minute when none is visible (0.4.115).
     func pollPresence() async {
         guard !pollingPresence, isAvailable, !shares.isEmpty else { return }
-        let now = Date()
-        let onScreen = NSApp.windows.contains { $0.isVisible && $0.occlusionState.contains(.visible) }
-        if !onScreen, now.timeIntervalSince(lastPresencePoll) < 60 { return }
-        lastPresencePoll = now
         pollingPresence = true
         defer { pollingPresence = false }
         for (noteID, shareID) in shares {
-            guard let url = URL(string: "\(Self.endpoint)/\(shareID)/presence") else { continue }
+            guard let url = URL(string: "\(Self.endpoint)/\(shareID)/presence"), WorkerBudget.spend() else { continue }
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
             req.httpMethod = "GET"
             guard let (data, response) = try? await session.data(for: req),
                   (response as? HTTPURLResponse)?.statusCode == 200,
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
-            let list = ((obj["viewers"] as? [[String: Any]]) ?? []).compactMap { v -> Viewer? in
-                guard let id = v["id"] as? String else { return nil }
-                return Viewer(id: id, active: (v["active"] as? Bool) ?? false)
-            }
-            onViewers?(noteID, list)
+            onViewers?(noteID, Self.viewers(obj))
         }
     }
 
@@ -132,7 +181,7 @@ final class NoteShare {
         polling = true
         defer { polling = false }
         for (noteID, shareID) in shares {
-            guard let list = try? await fetchComments(shareID: shareID), !list.isEmpty else { continue }
+            guard WorkerBudget.spend(), let list = try? await fetchComments(shareID: shareID), !list.isEmpty else { continue }
             take(list, noteID: noteID)
         }
     }
@@ -159,7 +208,7 @@ final class NoteShare {
     private var payloadProviders: [String: () -> Payload?] = [:]
 
     private func flushNow(noteID: String) {
-        guard let shareID = shares[noteID], let p = payloadProviders[noteID]?() else { return }
+        guard let shareID = shares[noteID], let p = payloadProviders[noteID]?(), WorkerBudget.spend() else { return }
         Task { @MainActor in try? await self.put(shareID: shareID, noteID: noteID, p) }
     }
 
@@ -168,11 +217,13 @@ final class NoteShare {
         let (data, response) = try await session.data(for: req)
         try Self.check(response)
         let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
-        return ((obj?["comments"] as? [[String: Any]]) ?? []).compactMap { c in
-            guard let id = c["id"] as? String, let text = c["text"] as? String else { return nil }
-            return Comment(id: id, task: c["task"] as? String, n: c["n"] as? Int,
-                           name: (c["name"] as? String) ?? "Guest", text: text)
-        }
+        return ((obj?["comments"] as? [[String: Any]]) ?? []).compactMap(Self.comment)
+    }
+
+    private static func comment(_ c: [String: Any]) -> Comment? {
+        guard let id = c["id"] as? String, let text = c["text"] as? String else { return nil }
+        return Comment(id: id, task: c["task"] as? String, n: c["n"] as? Int,
+                       name: (c["name"] as? String) ?? "Guest", text: text)
     }
 
     /// This Mac has a key to write the pages with.
@@ -204,8 +255,9 @@ final class NoteShare {
         let on = isEnabled
         let was = sending
         sending = on
+        CanvasShare.shared.accessChanged()
+        listen()
         if on {
-            startPolling()
             // Back on: what changed meanwhile goes up now.
             guard was == false else { return }
             for (noteID, payload) in payloadProviders where shares[noteID] != nil {
@@ -214,10 +266,6 @@ final class NoteShare {
         } else {
             for work in pending.values { work.cancel() }
             pending = [:]
-            pollTimer?.invalidate()
-            pollTimer = nil
-            presenceTimer?.invalidate()
-            presenceTimer = nil
             guard was != false else { return }
             for noteID in shares.keys { onViewers?(noteID, []) }
         }
@@ -244,9 +292,10 @@ final class NoteShare {
     /// Publishes (or refreshes) the note and returns its link.
     func share(noteID: String, _ payload: Payload) async throws -> URL {
         let shareID = shares[noteID] ?? Self.newShareID()
+        WorkerBudget.person()
         try await put(shareID: shareID, noteID: noteID, payload)
         shares[noteID] = shareID
-        startPolling()
+        listen()
         Log.info("share", "note \(noteID.prefix(8)) shared as \(shareID)")
         Telemetry.shared.track("note_share", ["chars": payload.text.count])
         return URL(string: "\(Self.endpoint)/\(shareID)")!
@@ -257,10 +306,12 @@ final class NoteShare {
         pending.removeValue(forKey: noteID)?.cancel()
         var req = try request(path: "/api/notes/\(shareID)")
         req.httpMethod = "DELETE"
+        WorkerBudget.person()
         let (_, response) = try await session.data(for: req)
         try Self.check(response)
         shares.removeValue(forKey: noteID)
         payloadProviders[noteID] = nil
+        listen()
         onViewers?(noteID, [])
         Log.info("share", "note \(noteID.prefix(8)) unshared (\(shareID))")
         Telemetry.shared.track("note_unshare")
@@ -271,17 +322,25 @@ final class NoteShare {
         guard let shareID = shares[noteID] else { return }
         payloadProviders[noteID] = payload
         guard isEnabled else { return }
+        push(noteID: noteID, shareID: shareID, after: debounce, payload: payload)
+    }
+
+    private func push(noteID: String, shareID: String, after: TimeInterval, payload: @escaping () -> Payload?) {
         pending[noteID]?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, let p = payload() else { return }
+            guard let self, self.shares[noteID] == shareID, let p = payload() else { return }
             self.pending[noteID] = nil
+            // Today's requests are spent: the page gets the latest text tomorrow.
+            guard WorkerBudget.spend() else {
+                return self.push(noteID: noteID, shareID: shareID, after: WorkerBudget.untilTomorrow(), payload: payload)
+            }
             Task { @MainActor in
                 do { try await self.put(shareID: shareID, noteID: noteID, p) }
                 catch { Log.warn("share", "note \(noteID.prefix(8)) update failed: \(error.localizedDescription)") }
             }
         }
         pending[noteID] = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + debounce, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + after, execute: work)
     }
 
     /// An answer confirmed with Return in a shared note: up now, no pause,
@@ -289,6 +348,7 @@ final class NoteShare {
     func pushNow(noteID: String, _ payload: Payload) async throws {
         guard let shareID = shares[noteID], isEnabled else { return }
         pending.removeValue(forKey: noteID)?.cancel()
+        WorkerBudget.person()
         try await put(shareID: shareID, noteID: noteID, payload)
     }
 
@@ -319,11 +379,23 @@ final class NoteShare {
         req.httpBody = try JSONSerialization.data(withJSONObject: [
             "text": p.text, "title": p.title, "color": p.color,
             "created": iso.string(from: p.created), "author": NSFullUserName(),
-            "ack": ack, "times": times, "est": p.est,
+            "ack": ack, "times": times, "est": p.est, "colors": Self.colors,
         ])
         let (_, response) = try await session.data(for: req)
         try Self.check(response)
         if !ack.isEmpty { unacked[noteID]?.subtract(ack) }
+    }
+
+    /// The theme's accents, dark and light: the page wears them as the note does (0.4.470).
+    static var colors: [String: [String]] {
+        func pair(_ c: ColorPair) -> [String] { [hex(c.dark), hex(c.light)] }
+        let t = ColorTheme.current
+        return ["primary": pair(t.primary), "action": pair(t.action), "secondary": pair(t.secondary), "secondarySoft": pair(t.secondarySoft)]
+    }
+
+    private static func hex(_ c: NSColor) -> String {
+        let c = c.usingColorSpace(.sRGB) ?? c
+        return String(format: "#%02x%02x%02x", Int((c.redComponent * 255).rounded()), Int((c.greenComponent * 255).rounded()), Int((c.blueComponent * 255).rounded()))
     }
 
     private static func check(_ response: URLResponse) throws {

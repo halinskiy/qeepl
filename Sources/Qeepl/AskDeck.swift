@@ -81,6 +81,8 @@ enum AskScreen {
         guard let m = optionRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
               let n = Int(ns.substring(with: m.range(at: 1))) else { return nil }
         var label = ns.substring(with: m.range(at: 2))
+        // A description in a column of its own on the same row.
+        if let column = label.range(of: #"\s{2,}"#, options: .regularExpression) { label = String(label[..<column.lowerBound]) }
         if label.hasSuffix("(esc)") { label = String(label.dropLast(5)).trimmingCharacters(in: .whitespaces) }
         return (n, label)
     }
@@ -144,13 +146,22 @@ enum AskScreen {
             return nil
         }
         let claudes = labels.contains { $0.hasPrefix("Type something") || $0.hasPrefix("Chat about this") }
+        // A permission: "Yes" first, or Claude's "Do you want to proceed?"
+        // right over the options.
+        let asked = lines[..<first].last { !$0.isEmpty } ?? ""
+        let permission = !claudes && (labels.first.map { $0.lowercased() == "yes" || $0.lowercased().hasPrefix("yes,") } ?? false
+                                      || asked.hasPrefix("Do you want"))
         var top = offset + first - 1
         while top >= 0, !ClaudeScreen.isRule(rows[top]) { top -= 1 }
         // No rule above the options: Claude cut its question to the window's
         // height ("↑ 6 more lines" under the menu, "│ обеих играх?" above
         // it). What is left of it is not the question: the menu starts at its
         // options, and the simple view over those rows has the question whole.
-        if top < 0, whole { return (offset + first, claudes, true) }
+        // A permission is not in the conversation: its command and its
+        // question are only what Claude still shows of them, so its rows are
+        // the terminal, the whole window, as in a plain one (17.12, Kostya's
+        // window of 21 rows: only "1. Yes 2. No" were left in sight).
+        if top < 0, whole { return permission ? (0, claudes, false) : (offset + first, claudes, true) }
         // Taller still, its first options scrolled away too: cut all the same.
         return (max(0, top), claudes, !whole)
     }
@@ -159,7 +170,8 @@ enum AskScreen {
     /// one row or wrapped onto two: the line under Claude's question.
     static func selectHint(_ lines: [String]) -> Bool {
         let tail = lines.filter { !$0.isEmpty }.suffix(3).joined(separator: " ")
-        return tail.contains("Enter to select") && tail.contains("to navigate")
+        // Claude Code 2.1.346 writes its keys small ("enter to select").
+        return tail.range(of: "Enter to select", options: .caseInsensitive) != nil && tail.contains("to navigate")
     }
 
     /// The prompt on these screen rows, or nil when there is none.
@@ -169,7 +181,7 @@ enum AskScreen {
         var q = run[0].line - 1
         while q >= 0, lines[q].isEmpty { q -= 1 }
         guard q >= 0, option(lines[q]) == nil else { return nil }
-        let question = lines[q]
+        var question = lines[q]
         // What it asks about: the block right above the question (a command
         // and its description), without Claude's status marks and headers.
         var d = q - 1
@@ -185,6 +197,15 @@ enum AskScreen {
         let permission = question.lowercased().contains("proceed") || question.lowercased().contains("make this edit")
             || first == "yes" || first.hasPrefix("yes,")
         if !permission, detail.count > 1 { detail = [] }
+        // A question longer than the window is wide: all its rows, not the last one.
+        if !permission {
+            var w = q - 1
+            while w >= 0, q - w < 6, !lines[w].isEmpty, option(lines[w]) == nil, !ClaudeScreen.isRule(lines[w]),
+                  let c = lines[w].first, !marks.contains(c), !"❯›>".contains(c) {
+                question = lines[w] + " " + question
+                w -= 1
+            }
+        }
         let options = run.map { o -> AskCard.Option in
             let l = o.label.lowercased()
             return AskCard.Option(number: o.n, label: o.label,
@@ -576,7 +597,10 @@ final class AskURLLink: NSView {
     static var ink: NSColor { Palette.secondary }
     static let font = NSFont.systemFont(ofSize: 14)
     /// Tests put their own here: a click in a test opens no browser.
-    static var open: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    static var open: (URL) -> Void {
+        get { LinkCard.open }
+        set { LinkCard.open = newValue }
+    }
 
     let url: URL
     var onClick: (() -> Void)?
@@ -612,16 +636,15 @@ final class AskURLLink: NSView {
     /// A right click on the link copies or opens it. Passed on, it went
     /// through the card to the terminal under it, whose card had no Copy.
     override func rightMouseDown(with event: NSEvent) {
-        Self.showCard(for: event, over: self, url: url)
+        guard let card = Self.showCard(for: event, over: self, url: url) else { return }
+        lit = true
+        card.onClose = { [weak self] in self?.lit = false }
     }
 
-    static func cardRows(url: URL) -> [[CardItem]] {
-        [[CardItem(title: L("Copy Link"), symbol: "link") {
-              CopyTarget.copyLink(url)
-              Toast.shared.show(L("Link copied"), kind: .success, duration: 1.5)
-          },
-          CardItem(title: L("Open Link"), symbol: "arrow.up.forward.square") { open(url) }]]
-    }
+    /// Its card is open: the link stands on the selection's ground.
+    private(set) var lit = false { didSet { if lit != oldValue { paint() } } }
+
+    static func cardRows(url: URL) -> [[CardItem]] { [LinkCard.rows(url)] }
 
     @discardableResult
     static func showCard(for event: NSEvent, over view: NSView, url: URL) -> CardMenu? {
@@ -637,6 +660,7 @@ final class AskURLLink: NSView {
             .foregroundColor: hover ? Self.ink.highlight(withLevel: 0.25) ?? Self.ink : Self.ink,
         ]
         if hover { attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue }
+        if lit { attrs[.backgroundColor] = Palette.selection(light: false) }
         label.attributedStringValue = NSAttributedString(string: text, attributes: attrs)
     }
 

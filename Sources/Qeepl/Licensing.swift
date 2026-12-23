@@ -109,7 +109,6 @@ final class Licensing {
     private(set) var license: License?
     private(set) var access: Access = .beta
     var isPro: Bool { access.isPro }
-    func allows(_ feature: ProFeature) -> Bool { isPro }
 
     /// What an admin Mac pretends to have, to see Qeepl as others do. Only
     /// a Mac with an admin license honours it; nothing leaves the Mac.

@@ -71,6 +71,14 @@ final class PtyKeeper {
         return queue.sync { lease >= 0 }
     }
 
+    /// The keeper that answers now runs from Qeepl's copy of its own: shells
+    /// it starts keep their access through updates.
+    var runsFromOwnCopy: Bool {
+        guard enabled else { return false }
+        let pid = queue.sync { lease >= 0 ? leasePid : 0 }
+        return pid > 0 && !KeeperHome.lostAccess(responsible: pid_t(pid), path: KeeperHome.path(of: pid_t(pid)))
+    }
+
     func keep(id: String, pid: pid_t, fd: Int32) {
         guard enabled, fd >= 0, pid > 0 else { return }
         let copy = dup(fd)
@@ -155,6 +163,7 @@ final class PtyKeeper {
     /// gone), so it ends like a closed window.
     func releaseUnclaimed() {
         guard enabled else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 10) { KeeperHome.prune() }
         if collected == nil { collected = collectAll() }
         guard let left = collected else { return }
         collected = [:]
@@ -173,8 +182,16 @@ final class PtyKeeper {
         queue.sync { [self] in
             var out: [String: Live] = [:]
             // No keeper: nothing outlived the last run; one starts with the first shell.
-            if hello() != nil, ensureLease(spawn: false) {
-                out = takeAll(from: socketPath, release: false)
+            // One that is there and does not answer is waited for: on a Mac
+            // out of memory it took ten seconds, was taken for gone after one,
+            // and its replacement ended eleven live terminals (0.4.450).
+            // A busy Mac answers late too (23.12: the Air under a booting
+            // simulator gave its list 25 s late, after Qeepl had started five
+            // working agents anew; the keeper's own copies of them died later).
+            let slow = MacLoad.patience(perCore: MacLoad.nowPerCore)
+            if slow > 1 { Log.warn("terminal", "the Mac is busy (load \(Int(MacLoad.nowPerCore * Double(MacLoad.coresNow)))): waiting longer for the pty keeper") }
+            if waitForKeeper(20 * slow) != nil, ensureLease(spawn: false) {
+                out = takeAll(from: socketPath, release: false, patience: slow)
             }
             // The keeper of an earlier build: its shells move to ours once, and it
             // leaves by itself when it holds nothing.
@@ -204,14 +221,14 @@ final class PtyKeeper {
 
     /// Queue: every shell a keeper holds. `release` lets that keeper go of
     /// each one after (an old keeper we move away from).
-    private func takeAll(from path: String, release: Bool) -> [String: Live] {
-        guard let list = PtyKeep.request(path, ["op": "list"], timeout: 1)?.obj["sessions"] as? [[String: Any]] else {
+    private func takeAll(from path: String, release: Bool, patience: Double = 1) -> [String: Live] {
+        guard let list = PtyKeep.request(path, ["op": "list"], timeout: 10 * patience)?.obj["sessions"] as? [[String: Any]] else {
             return [:]
         }
         var out: [String: Live] = [:]
         for s in list {
             guard let id = s["id"] as? String else { continue }
-            guard let reply = PtyKeep.request(path, ["op": "take", "id": id], timeout: 5),
+            guard let reply = PtyKeep.request(path, ["op": "take", "id": id], timeout: 5 * patience),
                   reply.obj["ok"] as? Bool == true, let fd = reply.fd,
                   let pid = (reply.obj["pid"] as? NSNumber)?.int32Value else { continue }
             let pending = (reply.obj["buffered"] as? String).flatMap { Data(base64Encoded: $0) } ?? Data()
@@ -244,25 +261,81 @@ final class PtyKeeper {
         healthTimer = t
     }
 
+    enum Answer: Equatable {
+        case up(Int)
+        /// It listens and does not answer: busy, or swapped out.
+        case silent
+        case nobody
+    }
+
+    static func ask(_ path: String, timeout: TimeInterval) -> Answer {
+        guard let sock = PtyKeep.connect(path, timeout: timeout) else { return .nobody }
+        defer { close(sock) }
+        guard PtyKeep.send(sock, ["op": "hello"]), let r = PtyKeep.receive(sock), r.obj["ok"] as? Bool == true,
+              let pid = (r.obj["pid"] as? NSNumber)?.intValue else { return .silent }
+        return .up(pid)
+    }
+
     /// Queue: the keeper's pid, nil when nobody answers.
-    private func hello() -> Int? {
-        guard let r = PtyKeep.request(socketPath, ["op": "hello"], timeout: 1), r.obj["ok"] as? Bool == true else {
+    private func hello(_ timeout: TimeInterval = 1) -> Int? {
+        if case .up(let pid) = Self.ask(socketPath, timeout: timeout) { return pid }
+        return nil
+    }
+
+    /// Queue: the keeper's pid; one that is there but slow, or only being
+    /// started by launchd, gets up to `limit`. One long question, not many
+    /// short ones: those pile up in its queue.
+    private func waitForKeeper(_ limit: TimeInterval) -> Int? {
+        switch Self.ask(socketPath, timeout: 1) {
+        case .up(let pid): return pid
+        case .silent:
+            Log.warn("terminal", "pty keeper is there and does not answer: waiting")
+            return hello(limit)
+        case .nobody:
+            guard Self.jobLoaded(jobLabel) else { return nil }
+            let deadline = Date().addingTimeInterval(min(limit, 8))
+            while Date() < deadline {
+                usleep(100_000)
+                if let pid = hello() { return pid }
+                if !Self.jobLoaded(jobLabel) { return nil }
+            }
             return nil
         }
-        return (r.obj["pid"] as? NSNumber)?.intValue
+    }
+
+    /// Since when a loaded keeper has not answered (queue).
+    private var silentSince: Date?
+    /// A keeper silent for so long is hung, and only then replaced: its end
+    /// is the end of every terminal it holds alone.
+    static let hungAfter: TimeInterval = 120
+
+    /// On a busy Mac a slow keeper is not hung (23.12: the Air's was taken
+    /// for hung two minutes into a load of 500 and ended with five agents).
+    static func mayReplace(loaded: Bool, silentSince: Date?, now: Date = Date(), patience: Double = 1) -> Bool {
+        !loaded || silentSince.map { now.timeIntervalSince($0) > hungAfter * patience } == true
     }
 
     /// Queue: a keeper runs and this Qeepl holds its lease. A new keeper (the
     /// old one was killed) gets every live shell again.
     private func ensureLease(spawn: Bool) -> Bool {
-        var pid = hello()
-        if pid == nil, spawn, self.spawn() {
-            for _ in 0..<40 {
-                usleep(50_000)
-                pid = hello()
-                if pid != nil { break }
+        // While it is known to be slow, main is not held for long again.
+        var pid = hello(silentSince == nil ? 1 : 0.3)
+        if pid == nil, spawn {
+            let loaded = Self.jobLoaded(jobLabel)
+            if loaded, silentSince == nil {
+                silentSince = Date()
+                pid = hello(3)
+            }
+            if pid == nil, Self.mayReplace(loaded: loaded, silentSince: silentSince, patience: MacLoad.patience(perCore: MacLoad.nowPerCore)),
+               self.spawn() {
+                silentSince = Date()
+                for _ in 0..<40 {
+                    usleep(50_000)
+                    if let up = hello(0.5) { pid = up; break }
+                }
             }
         }
+        if pid != nil { silentSince = nil }
         guard let pid else {
             if spawn, !warned {
                 warned = true
@@ -273,7 +346,7 @@ final class PtyKeeper {
         if lease >= 0, pid == leasePid { return true }
         if lease >= 0 { close(lease) }
         lease = -1
-        guard let sock = PtyKeep.connect(socketPath, timeout: 2),
+        guard let sock = PtyKeep.connect(socketPath, timeout: 5),
               PtyKeep.send(sock, ["op": "lease"]),
               let reply = PtyKeep.receive(sock), reply.obj["ok"] as? Bool == true else {
             Log.warn("terminal", "pty keeper \(pid) gave no lease")
@@ -293,11 +366,29 @@ final class PtyKeeper {
     /// and macOS ends all of them when the leftover "Qeepl" in the Dock is
     /// quit. launchd starts the job again if the keeper crashes; the keeper
     /// removes it when it leaves on purpose.
+    ///
+    /// The Dock's Quit also removes every job the app has loaded (launchd's
+    /// log, 14.12: "removing job: caller = Dock"), and a job belongs to the
+    /// app instance whose descendant loaded it. So a tiny background app of
+    /// ours, an instance of its own, loads it.
     private func spawn() -> Bool {
-        guard let exe = Self.executable else { return false }
+        // From its own copy of Qeepl: an update deletes the app's file, and
+        // with it the terminals' access to Downloads, Desktop and Documents.
+        guard let exe = KeeperHome.executable() ?? Self.executable else { return false }
         let label = jobLabel
         _ = Self.launchctl(["remove", label])
-        let ok = Self.launchctl(["submit", "-l", label, "--", exe, "pty-keeper", socketPath, Self.logPath, label])
+        let job = [label, exe, "pty-keeper", socketPath, Self.logPath, label]
+        if let starter = Self.starter, Self.run("/usr/bin/open", ["-g", "-n", starter, "--args"] + job) {
+            for _ in 0..<30 {
+                if Self.jobLoaded(label) {
+                    Log.info("terminal", "pty keeper started apart from Qeepl as launchd job \(label)")
+                    return true
+                }
+                usleep(100_000)
+            }
+            Log.warn("terminal", "the keeper's starter did not load its job: loading it here")
+        }
+        let ok = Self.launchctl(["submit", "-l", label, "--"] + job.dropFirst())
         guard ok else {
             Log.error("terminal", "pty keeper job \(label) was not accepted by launchd")
             return false
@@ -306,9 +397,19 @@ final class PtyKeeper {
         return true
     }
 
+    static var starter: String? {
+        let app = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/KeeperStarter.app")
+        return FileManager.default.fileExists(atPath: app.path) ? app.path : nil
+    }
+
+    /// launchd knows this job: it runs, or launchd is about to start it.
+    static func jobLoaded(_ label: String) -> Bool { launchctl(["list", label]) }
+
     /// Runs launchctl and waits up to 3 s. True on exit code 0.
     @discardableResult
-    static func launchctl(_ args: [String]) -> Bool {
+    static func launchctl(_ args: [String]) -> Bool { run("/bin/launchctl", args) }
+
+    static func run(_ tool: String, _ args: [String]) -> Bool {
         var attr: posix_spawnattr_t?
         posix_spawnattr_init(&attr)
         defer { posix_spawnattr_destroy(&attr) }
@@ -324,14 +425,14 @@ final class PtyKeeper {
         posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0)
         posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)
         posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0)
-        let all: [String] = ["/bin/launchctl"] + args
+        let all: [String] = [tool] + args
         var cArgs: [UnsafeMutablePointer<CChar>?] = all.map { strdup($0) } + [nil]
         defer { cArgs.forEach { free($0) } }
         let path: [String] = ["PATH=/usr/bin:/bin:/usr/sbin:/sbin"]
         var cEnv: [UnsafeMutablePointer<CChar>?] = path.map { strdup($0) } + [nil]
         defer { cEnv.forEach { free($0) } }
         var pid: pid_t = 0
-        guard posix_spawn(&pid, "/bin/launchctl", &actions, &attr, &cArgs, &cEnv) == 0 else { return false }
+        guard posix_spawn(&pid, tool, &actions, &attr, &cArgs, &cEnv) == 0 else { return false }
         var status: Int32 = 0
         for _ in 0..<60 {
             if waitpid(pid, &status, WNOHANG) == pid { return status == 0 }

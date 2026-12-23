@@ -38,7 +38,7 @@ final class HoldToQuitController {
         if let inactiveObserver { NotificationCenter.default.removeObserver(inactiveObserver) }
     }
 
-    /// Called before AppKit dispatches key equivalents to menus or WebKit.
+    /// Called before AppKit dispatches key equivalents to menus.
     /// Key codes work on Russian layouts too; no global event tap is installed.
     func handle(_ event: NSEvent) -> Bool {
         switch event.type {

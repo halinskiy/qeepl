@@ -1,7 +1,7 @@
 import AppKit
 
-/// Reserve canvas commands before WKWebView, PDF plug-ins or text views
-/// handle key equivalents. The local keyDown monitor uses the same router.
+/// Reserve canvas commands before terminals or text views handle key
+/// equivalents. The local keyDown monitor uses the same router.
 final class CanvasAppWindow: NSWindow {
     /// A key nobody takes (Esc over the canvas, an arrow in a note at its
     /// end, a command with nothing to undo) passes in silence: AppKit's beep

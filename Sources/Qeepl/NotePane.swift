@@ -32,7 +32,7 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// hold tasks.
     var agentNote = false { didSet { if agentNote != oldValue { refreshBoard(now: true) } } }
     /// The canvas window's id: the key a shared note's link hangs on.
-    var noteID: String?
+    var noteID: String? { didSet { board?.loadDrafts() } }
     /// Set on a note of the other Mac (0.4.125): its answers are confirmed
     /// there, its task dates and ticks come from there.
     weak var remote: RemoteNoteMirror?
@@ -73,6 +73,9 @@ final class NotePane: NSView, NSTextViewDelegate {
     private(set) var board: NoteBoardView?
     private var boardRevision = -1
     private var boardPending = false
+
+    /// What scrolls in the note now: its board or its text.
+    var readScroll: NSScrollView { boardShown ? board?.scroll ?? scroll : scroll }
 
     var boardShown: Bool { board?.isHidden == false }
 
@@ -117,6 +120,7 @@ final class NotePane: NSView, NSTextViewDelegate {
             if window?.firstResponder === textView { window?.makeFirstResponder(board) }
             board.rebuild()
         }
+        board.loadDrafts()
     }
 
     /// Bumps on every change of the characters, not of their styles
@@ -1188,7 +1192,9 @@ final class NotePane: NSView, NSTextViewDelegate {
         guard !t.isEmpty, t.utf8.count <= 320, t.count <= 80, !t.hasPrefix(":::"), !t.hasPrefix("%%"),
               !["• ", "- ", "* ", "◦ "].contains(where: { t.hasPrefix($0) }) else { return false }
         let letters = t.unicodeScalars.filter { CharacterSet.letters.contains($0) }
-        let caps = !letters.isEmpty && t == t.uppercased()
+        // Three letters at least: the first capital of a line being typed
+        // ("В" before "Ва") made a heading and the line jumped (23.12).
+        let caps = letters.count >= 3 && t == t.uppercased()
         return caps || (next.map(NoteText.isTask) ?? false)
     }
 
@@ -1487,7 +1493,6 @@ final class NotePane: NSView, NSTextViewDelegate {
         /// Lines the person adds under an answer already sent: the whole
         /// turn, which Return sends (agents read the turn as one answer).
         var turnBody: String?
-        var placeholder: Bool { !agent && body.isEmpty }
         /// Sent with Return: read only, gray (05.12).
         var sent: Bool { !agent && (mark == .saved || mark == .sending) }
     }
@@ -1861,22 +1866,28 @@ final class NotePane: NSView, NSTextViewDelegate {
         restyleKeepingView()
         Log.info("note", "note \(noteID.prefix(8)) answer confirmed (\(body.count) chars)")
         onMetaChange?()
-        if NoteShare.shared.isShared(noteID) {
-            fieldTrouble[key] = (.sending, body)
-            let payload = sharePayload
-            Task { @MainActor [weak self] in
-                do {
-                    try await NoteShare.shared.pushNow(noteID: noteID, payload)
-                    if self?.fieldTrouble[key]?.body == body { self?.fieldTrouble[key] = nil }
-                } catch {
-                    if self?.fieldTrouble[key]?.body == body { self?.fieldTrouble[key] = (.failed, body) }
-                    Log.warn("share", "note \(noteID.prefix(8)) answer not on the page: \(error.localizedDescription)")
-                    Toast.shared.show(L("Saved on this Mac, but the shared page didn't get it: %@. Press Return to try again.", "\(error.localizedDescription)"), kind: .error, duration: 5)
-                }
-                self?.invalidateNoteDrawing()
-            }
-        }
+        if NoteShare.shared.isShared(noteID) { pushAnswer(key: key, body: body) }
         invalidateNoteDrawing()
+    }
+
+    /// The confirmed answer onto the shared page at once. The toast asked for
+    /// Return to try again, which did nothing on the board: a button now.
+    private func pushAnswer(key: String, body: String) {
+        guard let noteID else { return }
+        fieldTrouble[key] = (.sending, body)
+        let payload = sharePayload
+        Task { @MainActor [weak self] in
+            do {
+                try await NoteShare.shared.pushNow(noteID: noteID, payload)
+                if self?.fieldTrouble[key]?.body == body { self?.fieldTrouble[key] = nil }
+            } catch {
+                if self?.fieldTrouble[key]?.body == body { self?.fieldTrouble[key] = (.failed, body) }
+                Log.warn("share", "note \(noteID.prefix(8)) answer not on the page: \(error.localizedDescription)")
+                Toast.shared.show(L("Shared page not updated", error.localizedDescription), kind: .error, duration: 8,
+                                  button: ToastButton(title: L("Try Again")) { [weak self] in self?.pushAnswer(key: key, body: body) })
+            }
+            self?.invalidateNoteDrawing()
+        }
     }
 
     /// Picks an answer option: its text becomes the person's answer right
@@ -2015,7 +2026,9 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// its owner) and confirmed, as Return in the field does. Nil when done,
     /// else why not.
     func replyForPerson(task: String, text answer: String) -> String? {
-        let body = answer.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespaces)
+        // Every line of the answer is a line of the task's field, as Shift+Return makes them in the text.
+        let lines = answer.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        let body = lines.joined(separator: "\n" + NoteText.emptyField)
         guard !body.isEmpty else { return "empty answer" }
         let text = textView.string
         guard let t = NoteText.tasks(in: text).first(where: { $0.text == task }) else { return "task not found" }
@@ -2091,26 +2104,6 @@ final class NotePane: NSView, NSTextViewDelegate {
         let left = caretField != nil
         caretField = now
         if left { remote?.flush() }
-    }
-
-    /// The comment block of the field `key` ("task:<text>" or "line:<text>").
-    func fieldBlock(forKey key: String) -> NSRange? {
-        let ns = textView.string as NSString
-        var lines: [(text: String, range: NSRange)] = []
-        ns.enumerateSubstrings(in: NSRange(location: 0, length: ns.length), options: .byLines) { sub, _, enclosing, _ in
-            lines.append((sub ?? "", enclosing))
-        }
-        var i = 0
-        while i < lines.count {
-            guard NoteText.isComment(lines[i].text) else { i += 1; continue }
-            var j = i + 1
-            while j < lines.count, NoteText.isComment(lines[j].text) { j += 1 }
-            if NoteText.fieldKey(above: i > 0 ? lines[i - 1].text : nil) == key {
-                return NSRange(location: lines[i].range.location, length: NSMaxRange(lines[j - 1].range) - lines[i].range.location)
-            }
-            i = j
-        }
-        return nil
     }
 
     func textDidEndEditing(_ notification: Notification) {
@@ -2266,6 +2259,14 @@ final class NotePane: NSView, NSTextViewDelegate {
     func deleteTask(at index: Int) -> Bool {
         guard let storage = textView.textStorage, index < storage.length,
               storage.attribute(.noteCheckbox, at: index, effectiveRange: nil) != nil else { return false }
+        return deleteTaskLine(at: index)
+    }
+
+    /// Deletes the task on the line at `index` with its field. A task in a
+    /// folded section (Later, Done) has no circle in the text, but the board
+    /// shows it and can close it too.
+    private func deleteTaskLine(at index: Int) -> Bool {
+        guard let storage = textView.textStorage, index < storage.length else { return false }
         let ns = textView.string as NSString
         let task = ns.paragraphRange(for: NSRange(location: index, length: 0))
         var end = NSMaxRange(task)
@@ -2294,6 +2295,53 @@ final class NotePane: NSView, NSTextViewDelegate {
         // click on the cross did not give it.
         if let window = textView.window, window.firstResponder !== textView { window.makeFirstResponder(textView) }
         return true
+    }
+
+    /// The cross on the board: the task goes with its conversation, as a
+    /// click on its circle in a plain note. The keyboard stays with the
+    /// board: in the text under it typing would not be seen. `archived`
+    /// tells a done task on the Done tab from a live one with the same words.
+    func closeTaskForPerson(_ task: String, archived: Bool = false) -> Bool {
+        let text = textView.string
+        let named = NoteText.tasks(in: text).filter { $0.text == task }
+        guard let t = named.first(where: { $0.archived == archived }) ?? named.first else { return false }
+        let start = NoteMerge.lines(text).prefix(t.line).reduce(0) { $0 + ($1 as NSString).length + 1 }
+        let ls = NoteMerge.lines(text)
+        var end = t.line + 1
+        while end < ls.count, NoteText.isComment(ls[end]) { end += 1 }
+        guard deleteTaskLine(at: start) else { return false }
+        closedTask = (Array(ls[t.line..<end]), t.section, t.fold)
+        closedTaskAt = Date()
+        refreshBoard(now: true)
+        Log.info("note", "note \(noteID?.prefix(8) ?? "-") a task closed on the board")
+        return true
+    }
+
+    /// The task last closed on the board, with its conversation and where it stood.
+    private var closedTask: (lines: [String], section: String?, fold: String?)?
+    private(set) var closedTaskAt = Date.distantPast
+
+    /// Brings back the task closed on the board: its own place while the note
+    /// is as it was, else the end of its section (a section left empty goes
+    /// seconds later, and an agent may have written since).
+    func undoCloseTask() -> Bool {
+        guard let task = closedTask else { return false }
+        closedTask = nil
+        let before = textView.string
+        board?.glideNext = true
+        defer { board?.glideNext = false }
+        if noteUndoManager.canUndo, noteUndoManager.undoActionName == L("Delete Task") {
+            noteUndoManager.undo()
+        } else {
+            var ls = NoteMerge.lines(before)
+            if let fold = task.fold { NoteText.insertIntoFold(task.lines, fold: fold, lines: &ls) }
+            else { NoteText.insertItem(task.lines, section: task.section, lines: &ls) }
+            let after = ls.joined(separator: "\n")
+            let r = Self.changedRange(before, after)
+            replaceKeepingView(r.old, with: r.new)
+        }
+        refreshBoard(now: true)
+        return textView.string != before
     }
 
     private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
@@ -2452,8 +2500,7 @@ final class NotePane: NSView, NSTextViewDelegate {
         Task { @MainActor in
             do {
                 let url = try await NoteShare.shared.share(noteID: noteID, payload)
-                Self.copy(url)
-                Toast.shared.show(L("Link copied: %@", "\(url.absoluteString)"), kind: .success, duration: 4)
+                CopyTarget.putShared(url)
             } catch {
                 Log.error("share", "note \(noteID.prefix(8)) share failed: \(error.localizedDescription)")
                 Toast.shared.show(L("Couldn't share: %@", "\(error.localizedDescription)"), kind: .error, duration: 4)
@@ -2484,14 +2531,12 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// The other Mac shared this note: its link is copied here (0.4.125).
     @objc func copyMirrorShareLink(_ sender: NSMenuItem) {
         guard let link = sender.representedObject as? String, let url = URL(string: link) else { return }
-        Self.copy(url)
-        Toast.shared.show(L("Link copied: %@", "\(link)"), kind: .success, duration: 3)
+        CopyTarget.putShared(url)
     }
 
     @objc func copyShareLink(_ sender: Any?) {
         guard let noteID, let url = NoteShare.shared.url(for: noteID) else { return }
-        Self.copy(url)
-        Toast.shared.show(L("Link copied: %@", "\(url.absoluteString)"), kind: .success, duration: 3)
+        CopyTarget.putShared(url)
     }
 
     @objc func stopSharing(_ sender: Any?) {
@@ -2499,17 +2544,12 @@ final class NotePane: NSView, NSTextViewDelegate {
         Task { @MainActor in
             do {
                 try await NoteShare.shared.unshare(noteID: noteID)
-                Toast.shared.show(L("Sharing stopped, the link no longer opens"), kind: .info, duration: 3)
+                Toast.shared.show(L("Sharing stopped"), kind: .info, duration: 3)
             } catch {
                 Log.error("share", "note \(noteID.prefix(8)) unshare failed: \(error.localizedDescription)")
                 Toast.shared.show(L("Couldn't stop sharing: %@", "\(error.localizedDescription)"), kind: .error, duration: 4)
             }
         }
-    }
-
-    private static func copy(_ url: URL) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url.absoluteString, forType: .string)
     }
 
     @objc private func colorAction(_ sender: NSMenuItem) {

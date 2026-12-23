@@ -76,13 +76,20 @@ extension CanvasWindowView {
         // twice as bright and a dimmed window's title twice as faint
         // (`cacheDisplay` fades a view with its own alpha).
         let border = box.layer?.borderWidth ?? 0, fade = box.alphaValue
+        // A sleeping window's still is cleared out of the picture below (it
+        // stays live under it): drawn first, it cost a pass over every pixel
+        // of the window for nothing (23.12).
+        let stillLayer = (terminal as? TerminalSleepView)?.layer
+        let stillImage = stillLayer?.contents
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         box.layer?.borderWidth = 0
         box.alphaValue = 1
+        stillLayer?.contents = nil
         defer {
             box.layer?.borderWidth = border
             box.alphaValue = fade
+            stillLayer?.contents = stillImage
             CATransaction.commit()
         }
         guard let rep = Self.pictureRep(of: box, scale: scale, colorSpace: window?.colorSpace) else { return false }
@@ -139,6 +146,18 @@ extension CanvasWindowView {
         if let colorSpace, let tagged = rep.retagging(with: colorSpace) { rep = tagged }
         rep.size = size
         return rep
+    }
+
+    /// Why the camera moves past this window live (for the `[zoom]` log).
+    func whyNoMotionPicture(scale: CGFloat) -> String {
+        if holdsKeyboard { return "keyboard" }
+        if (contentPane as? NotePane)?.hasMotionAnimation == true { return "animating" }
+        if isParked { return "parked" }
+        guard let p = motionPicture else { return "no picture" }
+        if p.size != bounds.size { return "picture of another size" }
+        if p.scale < scale * 0.7 { return String(format: "picture at %.1fx", p.scale) }
+        if p.at <= pictureStaleAt { return String(format: "changed %.1fs ago", Date().timeIntervalSince(pictureStaleAt)) }
+        return "picture not shown"
     }
 
     /// The keyboard is somewhere in this window.
@@ -234,6 +253,7 @@ extension CanvasViewController {
 
     /// The camera moves: windows with a fresh picture show it.
     func motionStarted() {
+        let stallMark = StallWatch.begin("motion-start"); defer { StallWatch.end(stallMark) }
         guard Self.motionPicturesEnabled, !isPersonDragging else { return }
         motionDropWork?.cancel()
         motionDropWork = nil
@@ -265,6 +285,7 @@ extension CanvasViewController {
     /// The camera rests: the live views come back, two windows a frame, the
     /// nearest to the screen's middle first.
     func motionRested() {
+        let stallMark = StallWatch.begin("motion-rest"); defer { StallWatch.end(stallMark) }
         // The lens still leads: AppKit takes the camera first, or the live
         // views would come back where it never drew.
         if lens != nil {
@@ -299,19 +320,21 @@ extension CanvasViewController {
     }
 
     /// While the canvas rests, windows near the screen get fresh pictures,
-    /// one every tick, those that stopped changing half a second ago.
+    /// one at a time, those that stopped changing half a second ago; after
+    /// each, the main thread stays free twice as long as it took (`RestWork`).
     func motionPicturesTick() {
+        let stallMark = StallWatch.begin("motion-pictures"); defer { StallWatch.end(stallMark) }
         guard Self.motionPicturesEnabled, !motionActive, motionDropQueue.isEmpty, let window = view.window, window.isVisible,
-              Date().timeIntervalSince(cameraMovedAt) > 0.4, NSEvent.pressedMouseButtons == 0, !isPersonDragging else { return }
+              Date().timeIntervalSince(cameraMovedAt) > 0.4, !isPersonDragging, RestWork.mayRun() else { return }
         let scale = motionScale
         let seen = scrollView.contentView.bounds
         let middle = NSPoint(x: seen.midX, y: seen.midY)
         let now = Date()
         let due = motionPictureCandidates(scale:scale,now:now)
-        // Far from the screen, a picture is memory for nothing; and all of
-        // them stay under `motionMemory`, the farthest go first.
-        let far = seen.insetBy(dx: -seen.width * 1.5, dy: -seen.height * 1.5)
-        for w in canvasWindows where w.motionPicture != nil && w.motionStill == nil && !w.frame.intersects(far) { w.motionPicture = nil }
+        // All pictures stay under `motionMemory`, the farthest go first. A
+        // picture far from the screen is kept while there is room: thrown away
+        // at once (till 23.12), every zoom out drew all the windows again,
+        // dozens of them right after the gesture, unchanged since.
         func size(_ p: (image: CGImage, outer: CGImage?, scale: CGFloat, size: NSSize, at: Date)?) -> Int {
             guard let p else { return 0 }
             return p.image.bytesPerRow * p.image.height + (p.outer.map { $0.bytesPerRow * $0.height } ?? 0)
@@ -326,7 +349,7 @@ extension CanvasViewController {
             }
         }
         guard let w = due.min(by: { hypot($0.frame.midX - middle.x, $0.frame.midY - middle.y) < hypot($1.frame.midX - middle.x, $1.frame.midY - middle.y) }) else { return }
-        w.makeMotionPicture(scale: scale)
+        RestWork.run { w.makeMotionPicture(scale: scale) }
     }
 
     func startMotionPictures() {

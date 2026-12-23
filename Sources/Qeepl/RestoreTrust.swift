@@ -52,6 +52,15 @@ enum RestoreTrust {
         return s.contains("yes, i trust this folder") && s.contains("enter to confirm")
     }
 
+    /// Another question of Claude's before its box is up ("Resume this
+    /// conversation?" over a long one left for hours): the person's to answer.
+    /// A menu with its line of keys at the very bottom; the old conversation
+    /// Claude prints on its way up can hold a numbered list, and has no such line.
+    static func isQuestion(_ screen: String) -> Bool {
+        let rows = fresh(screen).components(separatedBy: "\n")
+        return !isDialog(fresh(screen)) && ClaudeScreen.panelInPlaceOfBox(rows) != nil && AskScreen.optionRun(rows.suffix(40).map(AskScreen.clean)) != nil
+    }
+
     static func yesChosen(_ screen: String) -> Bool {
         screen.split(separator: "\n").contains { line in
             let t = line.trimmingCharacters(in: .whitespaces)
@@ -70,7 +79,7 @@ enum RestoreTrust {
     /// Claude is up and waits at its input.
     static func atPrompt(_ screen: String) -> Bool {
         let new = fresh(screen)
-        return !isDialog(new) && (new.contains("shift+tab") || new.contains("? for shortcuts"))
+        return !isDialog(new) && !isQuestion(new) && (new.contains("shift+tab") || new.contains("? for shortcuts"))
     }
 
     /// Claude drew its own screen: its input, or it works.
@@ -89,6 +98,8 @@ enum ProgramStart: Equatable {
     case starting
     /// Its folder trust question is on the screen.
     case asking
+    /// Another question of the program's is, and the person answers it.
+    case question
     /// Not up after `RestoreTrust.stuckAfter`.
     case stuck
     /// It ended before it drew its screen (an error, a session not found).
@@ -182,7 +193,7 @@ final class RestoreTrustWatch {
         }
         let dialog = answers && RestoreTrust.isDialog(RestoreTrust.fresh(text))
         let late = now.timeIntervalSince(started) >= RestoreTrust.stuckAfter
-        phase = up ? nil : dialog ? .asking : late ? .stuck : .starting
+        phase = up ? nil : dialog ? .asking : answers && RestoreTrust.isQuestion(text) ? .question : late ? .stuck : .starting
         guard now.timeIntervalSince(started) < RestoreTrust.watchLimit else { return end(phase) }
         guard answers else {
             if up { stop() }

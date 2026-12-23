@@ -13,6 +13,10 @@ import Foundation
 /// - `<task-notification>` with `<task-id>` (the agentId), `<tool-use-id>` and
 ///   `<status>` each time a background one stops;
 /// - a `SendMessage` to its agentId sets it going again.
+/// A `Workflow` call (Claude's orchestration, 2.1.346) is one line too: its
+/// result has `taskId` and `transcriptDir`, where `journal.jsonl` tells of
+/// the agents it started and finished (12.12: the simple view showed nothing
+/// of a workflow at work, the terminal "Waiting for 1 dynamic workflow").
 struct SubagentLog: Equatable {
     struct Agent: Equatable {
         var description: String
@@ -22,6 +26,13 @@ struct SubagentLog: Equatable {
         var id = ""
         /// 1: Claude's own; 2 and more: an agent's agent.
         var depth = 1
+        /// A workflow Claude runs, not one agent.
+        var workflow = false
+        /// A workflow's folder of its agents (`journal.jsonl`).
+        var runDir: String?
+        /// A workflow's agents finished and started so far.
+        var done = 0
+        var total = 0
     }
 
     private(set) var agents: [String: Agent] = [:]
@@ -40,11 +51,18 @@ struct SubagentLog: Equatable {
         return order.filter { agents[$0]?.running == true && !launched.contains($0) }
     }
 
+    /// Claude reads a web page through an agent of its own making
+    /// ("web-fetch"). Its terminal shows one call, "Fetch(https://…)", with no
+    /// agent's row (2.1.353): a step like any other, not an agent at work.
+    static let fetcher = "web-fetch"
+    static func fetches(_ input: [String: Any]?) -> Bool { input?["subagent_type"] as? String == fetcher }
+
     static let stops: Set<String> = ["completed", "failed", "killed", "stopped", "error", "cancelled"]
 
     mutating func read<S: StringProtocol>(line: S) {
         let calls = line.contains("\"tool_use\"")
-            && (line.contains("\"name\":\"Agent\"") || line.contains("\"name\":\"Task\"") || line.contains("\"name\":\"SendMessage\""))
+            && (line.contains("\"name\":\"Agent\"") || line.contains("\"name\":\"Task\"") || line.contains("\"name\":\"SendMessage\"")
+                || line.contains("\"name\":\"Workflow\""))
         let results = line.contains("\"tool_result\"") && !agents.isEmpty
         let notes = line.contains("<task-notification>") && !agents.isEmpty
         guard calls || results || notes else { return }
@@ -65,10 +83,14 @@ struct SubagentLog: Equatable {
                 guard let id = part["id"] as? String, let input = part["input"] as? [String: Any] else { continue }
                 switch part["name"] as? String {
                 case "Agent", "Task":
+                    if Self.fetches(input) { continue }
                     let words = (input["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if agents[id] == nil { order.append(id) }
                     agents[id] = Agent(description: words.isEmpty ? (input["subagent_type"] as? String ?? "agent") : words,
                                        since: at, running: true, id: id)
+                case "Workflow":
+                    if agents[id] == nil { order.append(id) }
+                    agents[id] = Agent(description: Self.workflowWords(input), since: at, running: true, id: id, workflow: true)
                 case "SendMessage":
                     if let to = input["to"] as? String, let tid = byAgentID[to], agents[tid] != nil {
                         agents[tid]?.running = true
@@ -79,14 +101,51 @@ struct SubagentLog: Equatable {
             case "tool_result":
                 guard let tid = part["tool_use_id"] as? String, agents[tid] != nil else { continue }
                 let result = obj["toolUseResult"] as? [String: Any]
-                if result?["status"] as? String == "async_launched", let agentID = result?["agentId"] as? String {
+                if result?["status"] as? String == "async_launched",
+                   let agentID = result?["agentId"] as? String ?? result?["taskId"] as? String {
                     byAgentID[agentID] = tid
+                    if let dir = result?["transcriptDir"] as? String { agents[tid]?.runDir = dir }
                 } else {
                     agents[tid]?.running = false
                 }
             default: break
             }
         }
+    }
+
+    /// A workflow in a few words, as Claude Code names it under its call:
+    /// its script's `meta.description`, else its name.
+    static func workflowWords(_ input: [String: Any]) -> String {
+        let script = input["script"] as? String ?? ""
+        for key in ["description", "name"] {
+            let pattern = key + #":\s*(['"`])((?:(?!\1).)+)\1"#
+            if let r = script.range(of: pattern, options: .regularExpression) {
+                let found = String(script[r])
+                if let q = found.firstIndex(where: { "'\"`".contains($0) }) {
+                    let words = found[found.index(after: q)..<found.index(before: found.endIndex)]
+                    let line = words.trimmingCharacters(in: .whitespaces)
+                    if !line.isEmpty { return line }
+                }
+            }
+        }
+        if let name = input["name"] as? String, !name.isEmpty { return name }
+        return "workflow"
+    }
+
+    /// A workflow's agents from its journal: those with a result (or an
+    /// error) and all it started.
+    static func workflowProgress(journal: String) -> (done: Int, total: Int) {
+        var started = Set<String>(), ended = Set<String>()
+        for line in journal.split(separator: "\n") {
+            guard let o = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  let id = o["agentId"] as? String else { continue }
+            switch o["type"] as? String {
+            case "started": started.insert(id)
+            case "result", "error", "failed", "killed", "cancelled": ended.insert(id)
+            default: break
+            }
+        }
+        return (ended.intersection(started).count, started.count)
     }
 
     private mutating func readNotifications(_ line: String) {
@@ -130,7 +189,7 @@ struct SubagentMeta: Equatable {
 
     init?(json: Data, at: Date) {
         guard let o = try? JSONSerialization.jsonObject(with: json) as? [String: Any],
-              let id = o["toolUseId"] as? String else { return nil }
+              let id = o["toolUseId"] as? String, o["agentType"] as? String != SubagentLog.fetcher else { return nil }
         let words = (o["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         self.init(toolUseID: id, description: words.isEmpty ? (o["agentType"] as? String ?? "agent") : words,
                   depth: (o["spawnDepth"] as? NSNumber)?.intValue ?? 1,
@@ -146,6 +205,11 @@ struct SubagentMeta: Equatable {
         var out = log.running.filter { !finished.contains($0.id) }
         for m in metas.sorted(by: { $0.at < $1.at }) where !m.finished && !known.contains(m.toolUseID) {
             out.append(SubagentLog.Agent(description: m.description, since: m.at, running: true, id: m.toolUseID, depth: m.depth))
+        }
+        for k in out.indices where out[k].workflow {
+            guard let dir = out[k].runDir,
+                  let journal = try? String(contentsOfFile: dir + "/journal.jsonl", encoding: .utf8) else { continue }
+            (out[k].done, out[k].total) = SubagentLog.workflowProgress(journal: journal)
         }
         guard let started else { return out }
         return out.filter { a in a.since.map { $0 >= started } ?? true }
@@ -194,7 +258,7 @@ struct SubagentReader {
     /// its conversation writes megabytes a minute.
     static var firstRead: UInt64 = 32 << 20
 
-    private static let marks = ["\"name\":\"Agent\"", "\"name\":\"Task\"", "\"name\":\"SendMessage\"",
+    private static let marks = ["\"name\":\"Agent\"", "\"name\":\"Task\"", "\"name\":\"SendMessage\"", "\"name\":\"Workflow\"",
                                 "<task-notification>", "async_launched"].map { Data($0.utf8) }
     private static let copies = ["\"type\":\"api-request", "\"type\":\"data-flow"].map { Data($0.utf8) }
 

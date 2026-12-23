@@ -10,12 +10,19 @@ enum CanvasGrid {
     static let gapChoices: [CGFloat] = [0, 4, 8, 16]
     private static let gapKey = "GridGap"
 
-    /// Space between neighbouring windows, global (View > Window Gap).
+    /// The gap the person chose (Settings > Window Gap).
+    static var chosenGap: CGFloat {
+        guard let v = UserDefaults.standard.object(forKey: gapKey) as? Double else { return 4 }
+        return CGFloat(v)
+    }
+
+    /// Room for the lines between windows in Nodes mode (0.4.480).
+    static let nodeGap: CGFloat = 64
+
+    /// Space between neighbouring windows: the chosen gap, widened in Nodes
+    /// mode. Setting it sets the chosen gap.
     static var gap: CGFloat {
-        get {
-            guard let v = UserDefaults.standard.object(forKey: gapKey) as? Double else { return 4 }
-            return CGFloat(v)
-        }
+        get { DockMode.isNodes ? max(chosenGap, nodeGap) : chosenGap }
         set { UserDefaults.standard.set(Double(newValue), forKey: gapKey) }
     }
 
@@ -51,14 +58,14 @@ enum CanvasGrid {
     }
 
     /// Default span of a new window.
-    static func span(for kind: PaneKind, url: String? = nil) -> (cols: Int, rows: Int) {
+    static func span(for kind: PaneKind) -> (cols: Int, rows: Int) {
         switch kind {
         case .terminal, .remote, .note: return (1, 1)
         }
     }
 
-    static func size(for kind: PaneKind, url: String? = nil) -> NSSize {
-        let sp = span(for: kind, url: url)
+    static func size(for kind: PaneKind) -> NSSize {
+        let sp = span(for: kind)
         return frame(Slot(col: 0, row: 0, cols: sp.cols, rows: sp.rows)).size
     }
 

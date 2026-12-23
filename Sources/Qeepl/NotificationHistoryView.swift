@@ -123,7 +123,8 @@ final class NotificationHistoryView: NSView {
 
     func reveal() {
         hideTimer?.invalidate()
-        guard !cards.isEmpty, !isOpen else { return }
+        // Off in Settings > Canvas > Notifications.
+        guard !cards.isEmpty, !isOpen, !isHidden else { return }
         transitionGeneration &+= 1
         let fromHidden = scrollView.isHidden
         // Refresh relative dates on opening, without a permanent timer.

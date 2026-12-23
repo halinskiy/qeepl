@@ -150,3 +150,24 @@ enum PersonIdle {
         return kinds.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min() ?? 0
     }
 }
+
+/// A busy Mac waits longer for everything (0.4.503). 23.12 the Air booted
+/// an iOS simulator (load 500 on 10 cores) just as Qeepl updated itself:
+/// the pty keeper answered 20 to 30 s late, Qeepl took it for gone and
+/// started five working agents anew, and every waking terminal said
+/// "Claude did not start" while Claude came up two minutes later.
+extension MacLoad {
+    static let busyAbove = 3.0
+
+    /// Runnable threads per core over the last minute, measured now.
+    static var nowPerCore: Double {
+        var avg = [Double](repeating: 0, count: 3)
+        guard getloadavg(&avg, 3) > 0 else { return 0 }
+        return avg[0] / Double(coresNow)
+    }
+
+    static var coresNow: Int { max(1, ProcessInfo.processInfo.activeProcessorCount) }
+
+    /// How many times longer a wait on a Mac this busy is.
+    static func patience(perCore: Double) -> Double { perCore > busyAbove ? 8 : 1 }
+}

@@ -234,11 +234,9 @@ final class RemoteNoteMirror {
         }
         shareURL = n.share
         // Shared on our request: the link goes to this Mac's clipboard.
-        if shareAskedAt != nil, let link = n.share {
+        if shareAskedAt != nil, let link = n.share.flatMap(URL.init(string:)) {
             shareAskedAt = nil
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(link, forType: .string)
-            Toast.shared.show(L("Link copied: %@", "\(link)"), kind: .success, duration: 4)
+            MainActor.assumeIsolated { _ = CopyTarget.putShared(link) }
         }
         if let agent = n.agent, agent != pane.agentNote { pane.agentNote = agent }
         if !colorDirty, let c = n.color, c != pane.colorId {
@@ -361,7 +359,7 @@ final class RemoteNoteMirror {
             sync?.mirrorChanged(self)
             if !isOnline {
                 let name = sync?.peers[peerID]?.name ?? "The other Mac"
-                Toast.shared.show(L("%@ is away: the answer is kept and confirms there when it is back", "\(name)"), kind: .info, duration: 4)
+                Toast.shared.show(L("%@ is away: answer saved", "\(name)"), kind: .info, duration: 4)
                 return true
             }
         }

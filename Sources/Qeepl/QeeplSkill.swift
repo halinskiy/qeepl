@@ -23,7 +23,7 @@ Answer in the person's language, warmly and short (4 to 6 sentences): an endless
 
 ## Features
 
-1. **Canvas.** Endless and zoomable. Two-finger scroll pans, pinch or Cmd+scroll zooms, a two-finger double tap on the background switches between the overview and 100%. Option+scroll scrolls the window under the pointer; Option+drag on the background pans. The background is your desktop as is, frosted, or flat grey (Settings).
+1. **Canvas.** Endless and zoomable. Two-finger scroll pans, pinch or Cmd+scroll zooms, a two-finger double tap on the background switches between the overview and 100%. Option+scroll scrolls the window under the pointer; Option+drag on the background pans. The background is your desktop as is, frosted, or Solid (Settings). Solid has its own Wallpaper page: eleven blurred pictures, ten plain shades, or a picture of the person's own with Blur and Dim.
 2. **New windows.** On an empty canvas a plus waits in the middle: it makes a terminal. Next to windows, hold Option near a window and pluses show in the free cells around it. Option+right click on the canvas opens a card: Terminal or Note right there. Cmd+T makes a terminal, Option+Cmd+N a note.
 3. **New terminal.** It offers the subscriptions found on this Mac (Claude and each Claude profile, Codex, Gemini, Kimi) in their colors: a digit runs one at once, Esc keeps a plain shell. File > New Terminal On opens one on the other Mac or an ssh host.
 4. **Windows.** They sit on a grid. Drag one by its title bar; dropping it on another window swaps them; resize by the edges in whole cells. Cmd+Z undoes moves and closes, Cmd+Shift+T brings back the last closed window. A double click on the title flies the camera to it. Right click opens a small card (Lock Window, text size, light terminals; for notes their color, light or dark, sharing).
@@ -35,7 +35,7 @@ Answer in the person's language, warmly and short (4 to 6 sentences): an endless
 10. **Two Macs.** Qeepl on another Mac of the person's on the same network shows its windows here as mirrors on one shared canvas; notes sync both ways (Settings > Macs).
 11. **Phone.** A Telegram bot tells the person when an agent waits and lets them answer from the phone (Settings > Telegram Bot).
 12. **Profiles.** Separate canvases for separate work (File > Profile).
-13. **Settings.** Cmd+, opens a panel at the right edge of the canvas: background, window gap, tools, minimap, Edge Glow, sleep, other Macs. Terminal presets, the Telegram bot, note sharing, folder access, profiles and the keys are its deeper pages: each comes in as a card over the last, with an arrow back.
+13. **Settings.** Cmd+, opens a panel at the right edge of the canvas: background and wallpaper, window gap, tools, minimap, Edge Glow, sleep, other Macs. Terminal presets, the Telegram bot, note sharing, folder access, profiles and the keys are its deeper pages: each comes in as a card over the last, with an arrow back.
 14. **Nothing gets lost.** Terminals keep running when Qeepl restarts or updates; windows, notes and conversations come back.
 
 ## Working in Qeepl yourself

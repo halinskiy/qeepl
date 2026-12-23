@@ -29,8 +29,6 @@ enum Onboarding {
         Log.info("onboarding", "fresh install: first-run look on")
     }
 
-    static var pending: Bool { UserDefaults.standard.bool(forKey: pendingKey) }
-
     /// What the first Claude is asked by itself.
     static var question: String {
         "What is Qeepl? Tell me in short, then offer to walk me through all of its features."
@@ -114,20 +112,25 @@ final class OnboardingHintView: NSView {
 
     init(lines: (String, String)) {
         super.init(frame: .zero)
-        for (l, text, size, alpha) in [(title, lines.0, CGFloat(22), CGFloat(0.88)), (subtitle, lines.1, 17, 0.55)] {
+        for (l, text, size) in [(title, lines.0, CGFloat(22)), (subtitle, lines.1, 17)] {
             l.stringValue = text
             l.font = .systemFont(ofSize: size, weight: l === title ? .medium : .regular)
-            l.textColor = Palette.ink.withAlphaComponent(alpha)
             l.alignment = .center
-            l.shadow = {
-                let s = NSShadow()
-                s.shadowColor = Palette.shade.withAlphaComponent(0.45)
-                s.shadowBlurRadius = 10
-                return s
-            }()
             addSubview(l)
         }
+        takeInk()
         alphaValue = 0
+    }
+
+    /// Light words with a shadow, dark ones without on a light ground.
+    func takeInk() {
+        for (l, alpha) in [(title, CGFloat(0.88)), (subtitle, 0.55)] {
+            l.textColor = Wallpaper.ink.withAlphaComponent(alpha)
+            let s = NSShadow()
+            s.shadowColor = Palette.shade.withAlphaComponent(0.45)
+            s.shadowBlurRadius = 10
+            l.shadow = Wallpaper.isLight ? nil : s
+        }
     }
     required init?(coder: NSCoder) { fatalError("not used") }
 

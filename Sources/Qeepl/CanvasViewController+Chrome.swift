@@ -19,6 +19,15 @@ enum CanvasChrome {
         set { UserDefaults.standard.set(newValue, forKey: minimapKey) }
     }
 
+    static let notificationsKey = "canvas.notifications"
+    /// The list of agents' notifications in the top left corner. Off unless
+    /// turned on in Settings > Canvas (17.12: it opened by itself whenever
+    /// the pointer met the corner, and was never used on purpose).
+    static var showsNotifications: Bool {
+        get { UserDefaults.standard.object(forKey: notificationsKey) as? Bool ?? false }
+        set { UserDefaults.standard.set(newValue, forKey: notificationsKey) }
+    }
+
     private static func flag(_ key: String) -> Bool {
         let d = UserDefaults.standard
         return d.object(forKey: key) as? Bool ?? d.object(forKey: legacyKey) as? Bool ?? true
@@ -41,6 +50,8 @@ extension CanvasViewController {
     func applyCanvasChrome() {
         toolbar.isHidden = !CanvasChrome.showsTools
         minimap.isHidden = !CanvasChrome.showsMinimap
+        if !CanvasChrome.showsNotifications { notificationHistory.hide() }
+        notificationHistory.isHidden = !CanvasChrome.showsNotifications
         // With the tools out of sight, another tool must not stay on unseen.
         if !CanvasChrome.showsTools, tool != .cursor { setTool(.cursor) }
     }

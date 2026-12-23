@@ -13,11 +13,15 @@ extension CanvasViewController {
     /// `w` and everything docked to it through any chain of docks. Asleep
     /// (locked) windows of the group go along (0.4.175): left
     /// behind, they broke the dock without a word.
-    func dockedGroup(of w: CanvasWindowView, among pool: [CanvasWindowView]? = nil) -> [CanvasWindowView] {
+    func dockedGroup(of w: CanvasWindowView, among pool: [CanvasWindowView]? = nil, touching: Bool = true) -> [CanvasWindowView] {
         let windows = pool ?? canvasWindows
+        // Nodes: linked windows move on their own, their lines follow.
+        if DockMode.isNodes { return windows.filter { $0 === w && !$0.isClosing } }
         var ids: Set<String> = [w.id]
         var queue = [w.id]
-        let pairs = allLinks
+        // Default: only pairs that touch go together; a pair apart is not a
+        // dock (22.12: a drop lit windows across the canvas).
+        let pairs = touching ? allLinks.filter { seam(of: $0) != nil } : allLinks
         while let id = queue.popLast() {
             for l in pairs where l.has(id) {
                 if let o = l.other(than: id), ids.insert(o).inserted { queue.append(o) }

@@ -174,8 +174,6 @@ final class JobPillView: NSView {
     static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
     static let padX: CGFloat = 10, padY: CGFloat = 4, timeGap: CGFloat = 10, maxLines = 4
     private var copiedAt: Date?
-    /// Tests copy into a pasteboard of their own, never the person's.
-    static var pasteboard: NSPasteboard = .general
 
     init(job: RunningJob) {
         self.job = job
@@ -272,8 +270,7 @@ final class JobPillView: NSView {
 
     /// The command to the clipboard; the pill says "Copied" for a moment.
     func copyCommand() {
-        Self.pasteboard.clearContents()
-        Self.pasteboard.setString(job.command, forType: .string)
+        guard CopyTarget.put(job.command, said: L("Command copied")) else { return }
         copiedAt = Date()
         needsDisplay = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in self?.needsDisplay = true }

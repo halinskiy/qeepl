@@ -35,7 +35,6 @@ final class SimpleImages: @unchecked Sendable {
             bytes -= data.removeValue(forKey: old)?.count ?? 0
             images[old] = nil
             thumbs[old] = nil
-            attachments = attachments.filter { !$0.key.hasPrefix(old) }
         }
         return k
     }
@@ -76,29 +75,6 @@ final class SimpleImages: @unchecked Sendable {
         return NSSize(width: max(1, w.rounded()), height: max(1, h.rounded()))
     }
 
-    /// The same attachment object for the same picture and size: the text
-    /// view compares the conversation by its attributes, and a new object
-    /// every time would lay it all out again on each output.
-    func attachment(_ k: String, width: CGFloat, maxHeight: CGFloat) -> NSTextAttachment? {
-        guard let img = image(k) else { return nil }
-        let size = Self.fit(img.size, width: width, maxHeight: maxHeight)
-        guard size.width > 1 else { return nil }
-        let id = "\(k)@\(Int(size.width))x\(Int(size.height))"
-        lock.lock()
-        defer { lock.unlock() }
-        if let a = attachments[id] { return a }
-        let rounded = NSImage(size: size, flipped: false) { rect in
-            NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6).addClip()
-            img.draw(in: rect)
-            return true
-        }
-        let a = NSTextAttachment()
-        a.image = rounded
-        a.bounds = CGRect(origin: .zero, size: size)
-        if attachments.count > 200 { attachments.removeAll() }
-        attachments[id] = a
-        return a
-    }
 }
 
 extension SimpleImages {
@@ -167,32 +143,6 @@ struct PictureRef: Equatable {
     }
 }
 
-/// Where Qeepl's own copies go (pictures, the simple view's words, Claude's
-/// box): the person's pasteboard; tests put one of their own here.
-enum CopyTarget {
-    nonisolated(unsafe) static var pasteboard: NSPasteboard = .general
-
-    /// Copy Link puts what the person sees: an address for a mail link, a
-    /// number for a phone one, not "mailto:" in front of it.
-    static func linkText(_ url: URL) -> String {
-        // A file's link copies its path, as it was written.
-        if url.isFileURL { return (url.path as NSString).abbreviatingWithTildeInPath }
-        guard let scheme = url.scheme?.lowercased(), ["mailto", "tel", "sms", "facetime"].contains(scheme) else {
-            return url.absoluteString
-        }
-        var rest = String(url.absoluteString.dropFirst(scheme.count + 1))
-        if rest.hasPrefix("//") { rest.removeFirst(2) }
-        if let query = rest.firstIndex(of: "?") { rest = String(rest[..<query]) }
-        rest = rest.removingPercentEncoding ?? rest
-        return rest.isEmpty ? url.absoluteString : rest
-    }
-
-    static func copyLink(_ url: URL) {
-        pasteboard.clearContents()
-        pasteboard.setString(linkText(url), forType: .string)
-    }
-}
-
 /// Copy Image (03.12): a picture onto the pasteboard the way Telegram puts
 /// one, so ⌘V gives it back to Claude in any terminal, to Telegram, to Preview.
 @MainActor
@@ -224,7 +174,7 @@ enum PictureCopy {
                          _ picture: @escaping () -> (image: NSImage?, key: String?)) -> [[CardItem]] {
         [[CardItem(title: L("Copy Image"), symbol: "doc.on.doc", shortcut: shortcut) {
             let p = picture()
-            if copy(p.image, key: p.key) { copied?() }
+            if copy(p.image, key: p.key) { copied?() } else { CopyTarget.tell(false) }
         }]]
     }
 
@@ -539,7 +489,10 @@ final class ImageLightbox: NSView, CursorProviding {
     @discardableResult
     func copyPicture() -> Bool {
         let p = shownPicture
-        guard PictureCopy.copy(p.image, key: p.key) else { return false }
+        guard PictureCopy.copy(p.image, key: p.key) else {
+            CopyTarget.tell(false)
+            return false
+        }
         say()
         return true
     }

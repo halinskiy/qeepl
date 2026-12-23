@@ -20,6 +20,19 @@ final class RemoteClient {
                 self.requestRedrawOfMirrors()
             }
         }
+        NotificationCenter.default.addObserver(forName: AccountNames.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                RemoteBridge.shared.accountNamesChanged()
+                guard let self, self.connectedHost != nil else { return }
+                self.conn?.send(["cmd": "account-names", "names": AccountNames.shared.wire])
+            }
+        }
+        NotificationCenter.default.addObserver(forName: AccountLimits.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                RemoteBridge.shared.accountLimitsChanged()
+                self?.sendAccountLimits()
+            }
+        }
     }
     weak var controller: CanvasViewController?
 
@@ -32,6 +45,12 @@ final class RemoteClient {
     private(set) var hostVersion: String?
     /// The first version whose host takes Reply's quote (`reply-quote`).
     static let quotesSince = "0.4.419"
+    /// The first host that takes `file-read-stop`; an older one would answer
+    /// "unknown command" to a Cancel.
+    static let readStopsSince = "0.4.464"
+    /// The first host that takes `account-limits`; an older one would answer
+    /// "unknown command", and a toast would ask to update it.
+    static let limitsSince = "0.4.466"
     private var pendingHost: String?
     private var mirrors: [String: CanvasWindowView] = [:]  // host window id -> mirror
     /// Browsers and VS Code of the host (0.4.140), by host window id.
@@ -303,6 +322,17 @@ final class RemoteClient {
                               "ver": RemoteBridge.appVersion,
                               "notes": NoteSync.version,
                               "peer": (self.controller?.noteSync ?? NoteSync.shared).selfID]])
+            // A first-time connection waits for a human on the host to click
+            // Allow; say so instead of looking frozen. Counted from our hello:
+            // a Mac that is slow to reach, or not there at all, asks nobody.
+            // Quiet auto attempts never toast: their sticky "Waiting for
+            // approval" used to outlive the actual reconnect.
+            guard !auto else { return }
+            self.approveTimer?.invalidate()
+            self.approveTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
+                guard let self, self.connectedHost == nil, self.conn != nil else { return }
+                Toast.shared.show(L("Click Allow on %@", "\(name)"), kind: .action, duration: nil)
+            }
         }
         c.onMessage = { [weak self, weak c] obj in
             guard let self, let c, self.conn === c else { return }
@@ -318,17 +348,7 @@ final class RemoteClient {
         // Automatic attempts stay quiet until they succeed; a failed retry
         // toasting every few seconds would be noise.
         if !auto {
-            Toast.shared.show(L("Connecting to %@…", "\(name)"), kind: .progress, duration: nil)
-        }
-        // A first-time connection waits for a human on the host to click
-        // Allow; say so instead of looking frozen. Quiet auto attempts never
-        // toast: their sticky "Waiting for approval" used to outlive the
-        // actual reconnect.
-        if !auto {
-            approveTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
-                guard let self, self.connectedHost == nil, self.conn != nil else { return }
-                Toast.shared.show(L("Waiting for approval: click Allow on %@", "\(name)"), kind: .action, duration: nil)
-            }
+            Toast.shared.show(L("Connecting to %@…", Self.shortName("\(name)")), kind: .progress, duration: nil)
         }
         // A SYN to a port that died with a host restart can sit in waiting
         // forever, and a pending attempt blocks every retry: the reconnect
@@ -357,6 +377,7 @@ final class RemoteClient {
         guard conn != nil else { return }
         stopPings()
         cancelFileTransfer()
+        RemoteFiles.shared.hostGone()
         hostSupportsFileTransfer = false
         approveTimer?.invalidate()
         approveTimer = nil
@@ -378,7 +399,7 @@ final class RemoteClient {
         removeAllMirrors()
         if let host = connectedHost {
             Log.info("remote", "disconnected from \(host)")
-            Toast.shared.show(L("Disconnected from %@", "\(host)"), kind: .info, duration: 2.5)
+            Toast.shared.show(L("Disconnected from %@", Self.shortName(host)), kind: .info, duration: 2.5)
         }
         connectedHost = nil
         pendingHost = nil
@@ -395,6 +416,7 @@ final class RemoteClient {
             lanFailedAt = Date()
         }
         cancelFileTransfer()
+        RemoteFiles.shared.hostGone()
         hostSupportsFileTransfer = false
         approveTimer?.invalidate()
         approveTimer = nil
@@ -433,9 +455,9 @@ final class RemoteClient {
             if quiet {
                 // Moving to a faster route: nothing to tell.
             } else if wasConnected {
-                Toast.shared.show(L("Connection to %@ lost", "\(host)"), kind: .error, duration: 5)
+                Toast.shared.show(L("Connection to %@ lost", Self.shortName(host)), kind: .error, duration: 5)
             } else if !autoAttempt {
-                Toast.shared.show(L("Could not connect to %@", "\(host)"), kind: .error, duration: 5)
+                Toast.shared.show(L("Could not connect to %@", Self.shortName(host)), kind: .error, duration: 5)
             }
         }
         autoAttempt = false
@@ -549,35 +571,76 @@ final class RemoteClient {
     // MARK: - Docking on the host (0.4.126)
 
     /// The host's id of a mirror on this canvas: its terminal or its note.
+    /// A request of `RemoteFiles` to the host; false without a connection.
+    func sendFileRequest(_ obj: [String: Any]) -> Bool {
+        guard let conn else { return false }
+        conn.send(obj)
+        return true
+    }
+
+    /// What this Mac knows of the subscriptions' limits, to a host that takes it.
+    private func sendAccountLimits() {
+        guard connectedHost != nil, let ver = hostVersion,
+              !UpdateController.version(Self.limitsSince, isNewerThan: ver) else { return }
+        conn?.send(["cmd": "account-limits", "limits": AccountLimits.shared.wire()])
+    }
+
+    /// A cancelled `RemoteFiles` read, to a host that knows the word.
+    func sendFileReadStop(_ obj: [String: Any]) {
+        guard let ver = hostVersion, !UpdateController.version(Self.readStopsSince, isNewerThan: ver) else { return }
+        _ = sendFileRequest(obj)
+    }
+
     func hostID(of w: CanvasWindowView) -> String? {
         if w.kind == .remote { return mirrors.first(where: { $0.value === w })?.key }
-        if w.isNoteMirror, let m = NoteSync.shared.mirror(for: w), let ch = noteChannel, m.channel === ch { return m.id }
+        // Two Macs that mirror each other share notes over both connections:
+        // a note of the host can come over the one the host opened here. Its
+        // id is the same; asked only of this connection's channel, it was nil
+        // after a restart, and its knob undocked nothing (17.12).
+        if w.isNoteMirror, let m = NoteSync.shared.mirror(for: w), let ch = noteChannel,
+           m.channel === ch || (ch.peerID != nil && m.peerID == ch.peerID) { return m.id }
         return nil
     }
 
     /// Docks two mirrors on the host: they land there where they are here,
     /// side by side, and the host checks the pair like its own knob.
-    func requestLink(_ a: CanvasWindowView, _ b: CanvasWindowView) {
-        guard let conn, let ha = hostID(of: a), let hb = hostID(of: b) else {
-            Toast.shared.show(L("Dock windows of the same Mac: both from %@, or both from this one", connectedHost ?? L("the other Mac")), kind: .action, duration: 5)
-            return
+    /// True when the request went out.
+    @discardableResult
+    func requestLink(_ a: CanvasWindowView, _ b: CanvasWindowView) -> Bool {
+        guard let conn else {
+            Toast.shared.show(L("Reconnect to dock"), kind: .action, duration: 5)
+            return false
+        }
+        guard let ha = hostID(of: a), let hb = hostID(of: b) else {
+            Toast.shared.show(L("Dock windows of one Mac", connectedHost ?? L("the other Mac")), kind: .action, duration: 5)
+            return false
         }
         func f(_ r: NSRect) -> [Double] { [r.minX, r.minY, r.width, r.height].map(Double.init) }
         conn.send(["cmd": "link", "a": ha, "b": hb, "fa": f(a.frame), "fb": f(b.frame)])
         Log.info("remote", "asked \(connectedHost ?? "?") to dock \(ha.prefix(8)) <-> \(hb.prefix(8))")
         Telemetry.shared.track("remote_dock")
+        return true
     }
 
-    func requestUnlink(_ l: TerminalLink) {
+    @discardableResult
+    func requestUnlink(_ l: TerminalLink) -> Bool {
         // A window of this Mac is `mirror-<id>` on the host: a dock the host
         // made between its terminal and its mirror of one here (0.4.140).
         func name(_ id: String) -> String? {
             guard let w = controller?.canvasWindows.first(where: { $0.id == id }) else { return nil }
             return w.isMirror ? hostID(of: w) : "mirror-" + w.id
         }
-        guard let conn, let a = name(l.a), let b = name(l.b) else { return }
+        guard let conn else {
+            Toast.shared.show(L("Reconnect to undock"), kind: .action, duration: 5)
+            return false
+        }
+        guard let a = name(l.a), let b = name(l.b) else {
+            Log.warn("remote", "cannot undock \(l.a.prefix(15)) x \(l.b.prefix(15)): no id on \(connectedHost ?? "?")")
+            return false
+        }
         conn.send(["cmd": "unlink", "a": a, "b": b])
         Log.info("remote", "asked \(connectedHost ?? "?") to undock \(a.prefix(8)) x \(b.prefix(8))")
+        return true
     }
 
     // MARK: - A terminal here docked to one of the host's (0.4.130)
@@ -734,6 +797,14 @@ final class RemoteClient {
         return true
     }
 
+    /// A Mac's name for a toast: "Kostya’s MacBook Air" is "MacBook Air".
+    static func shortName(_ name: String) -> String {
+        for mark in ["’s ", "'s "] {
+            if let r = name.range(of: mark), !name[r.upperBound...].isEmpty { return String(name[r.upperBound...]) }
+        }
+        return name
+    }
+
     /// True while a host `frame` event is being applied to a mirror, so the
     /// resulting didSet is not sent back to the host as a move.
     private var applyingHostFrame = false
@@ -766,7 +837,28 @@ final class RemoteClient {
         guard !applyingHostFrame, conn != nil,
               let hostId = mirrors.first(where: { $0.value === w })?.key
         else { return }
+        localMoves[hostId] = (w.frame, Date())
         frameBatcher.submit(hostId, w.frame)
+    }
+
+    /// Where the host last said each of its windows stands (a snapshot or a
+    /// `frame` event), by host id.
+    private var hostFrames: [String: NSRect] = [:]
+    /// Mirrors this Mac moved itself, by host id: where to and when.
+    private var localMoves: [String: (to: NSRect, at: Date)] = [:]
+
+    /// A snapshot the host built before this Mac's move and delivered after
+    /// it (22.12: the Air, 36 MB behind after its restart, resynced with a
+    /// snapshot from 10:05:47 that reached the Pro at 10:06:05; the swap at
+    /// 10:05:56 in between went back): a mirror this Mac moved in the last
+    /// minute, which the snapshot puts back where the host had it before,
+    /// keeps its new place and the host gets it again.
+    static func keepsLocalMove(snapshot: NSRect, hostBefore: NSRect?, moved: NSRect, at: Date, now: Date = Date()) -> Bool {
+        guard now.timeIntervalSince(at) < 60, let before = hostBefore else { return false }
+        func same(_ a: NSRect, _ b: NSRect) -> Bool {
+            abs(a.minX - b.minX) < 1 && abs(a.minY - b.minY) < 1 && abs(a.width - b.width) < 1 && abs(a.height - b.height) < 1
+        }
+        return same(snapshot, before) && !same(snapshot, moved)
     }
 
     /// Mirror output received in this main-queue turn, fed in one go per
@@ -795,22 +887,22 @@ final class RemoteClient {
     func sendFiles(_ urls: [URL], to mirror: CanvasWindowView) -> Bool {
         guard let connection = conn, let host = connectedHost, !mirror.isOfflineMirror,
               let hostID = mirrors.first(where: { $0.value === mirror })?.key else {
-            Toast.shared.show(L("Reconnect to the other Mac before dropping files"), kind: .action, duration: 5)
+            Toast.shared.show(L("Reconnect to send files"), kind: .action, duration: 5)
             return false
         }
         guard !mirror.isLocked else {
-            Toast.shared.show(L("Unlock this terminal before dropping files"), kind: .action, duration: 5,
+            Toast.shared.show(L("Unlock the terminal first"), kind: .action, duration: 5,
                               button: ToastButton(title: L("Unlock")) { [weak self, weak mirror] in
                                   if let mirror, !mirror.isClosing { self?.controller?.setLocked(mirror, false) }
                               })
             return false
         }
         guard hostSupportsFileTransfer else {
-            Toast.shared.show(L("Update Qeepl on %@, reconnect, then drop the files again", "\(host)"), kind: .action, duration: 7)
+            Toast.shared.show(L("Update Qeepl on %@ first", "\(host)"), kind: .action, duration: 7)
             return false
         }
         guard fileSender == nil else {
-            Toast.shared.show(L("A file transfer is already running; wait for it to finish"), kind: .action, duration: 5)
+            Toast.shared.show(L("A transfer is still running"), kind: .action, duration: 5)
             return false
         }
         guard !urls.isEmpty else { return false }
@@ -833,7 +925,8 @@ final class RemoteClient {
                 self.fileSender = nil
                 self.fileTransferToken = nil
                 Log.info("remote", "transferred \(paths.count) file(s) to \(host), terminal \(hostID.prefix(8))")
-                Toast.shared.show(L("Sent %@ to %@; paths pasted into the terminal", "\(label)", "\(host)"), kind: .success, duration: 5)
+                Toast.shared.show(count == 1 ? L("File sent to %@", host)
+                                  : L("%d files sent to %@", count, host), kind: .success, duration: 5)
             }, failed: { [weak self, weak connection] error in
                 guard let self, self.fileTransferToken == token else { return }
                 if let id = self.fileSender?.id, self.conn === connection {
@@ -848,7 +941,7 @@ final class RemoteClient {
                 let share = total == 0 ? 1 : Double(sent) / Double(total)
                 Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil, progress: share)
             })
-        Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil)
+        Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil, progress: 0)
         fileSender?.start()
         return true
     }
@@ -904,6 +997,7 @@ final class RemoteClient {
             // HEIC these days): AppKit decodes it, PNG travels.
             png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
         }
+        png = png.map(Self.compactPNG)
         let text = pb.string(forType: .string)
         // The picture is kept here too, for its "[Image #N]" in the box: the
         // paste never reached the terminal's own record (01.12: only the
@@ -954,7 +1048,31 @@ final class RemoteClient {
         }
     }
 
+    /// A picture to send, as an ordinary PNG: 8 bits a channel, sRGB. A
+    /// screenshot of a wide colour screen is 16 bits a channel, and its PNG
+    /// came to 18-27 MB (22.12: Kostya pasted a screenshot into a terminal of
+    /// the Air, both Macs stalled on 36 MB of base64 on the line the
+    /// terminals' output takes). Small pictures go as they are.
+    nonisolated static func compactPNG(_ data: Data) -> Data {
+        guard data.count > 3 * 1_048_576,
+              let src = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return data }
+        let w = image.width, h = image.height
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return data }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let flat = ctx.makeImage() else { return data }
+        let out = NSMutableData()
+        guard let dst = CGImageDestinationCreateWithData(out, "public.png" as CFString, 1, nil) else { return data }
+        CGImageDestinationAddImage(dst, flat, nil)
+        guard CGImageDestinationFinalize(dst), out.length < data.count else { return data }
+        Log.info("remote", "picture \(w)x\(h) made ordinary: \(data.count) -> \(out.length) bytes")
+        return out as Data
+    }
+
     func shareClipboardImage(_ png: Data) -> String? {
+        let png = Self.compactPNG(png)
         guard let conn, let host = connectedHost, png.count <= Self.maxClipboardBytes else { return nil }
         conn.send(["cmd": "clipboard", "kind": "png", "data": png.base64EncodedString()])
         return host
@@ -964,7 +1082,7 @@ final class RemoteClient {
         guard let conn else { return false }
         if let png {
             guard png.count <= Self.maxClipboardBytes else {
-                Toast.shared.show(L("Clipboard image is too large to send (%@ MB)", "\(png.count / 1_048_576)"), kind: .error, duration: 5)
+                Toast.shared.show(L("Image too large: %@ MB", "\(png.count / 1_048_576)"), kind: .error, duration: 5)
                 return true
             }
             Log.info("remote", "shipping clipboard image (\(png.count) bytes) to \(connectedHost ?? "?")")
@@ -1038,6 +1156,10 @@ final class RemoteClient {
                 autoRetryTimer?.invalidate()
                 autoRetryTimer = nil
                 conn?.send(["cmd": "remote-attach"])
+                // The subscriptions' names, both ways (17.12).
+                conn?.send(["cmd": "account-names", "names": AccountNames.shared.wire])
+                // The docking mode, both ways: the later choice wins (0.4.484).
+                conn?.send(["cmd": "dock-mode"].merging(DockMode.wire) { a, _ in a })
                 startPings()
                 // A hello is not a canvas. Bound the wait for its first snapshot as well.
                 attemptTimer = Timer(timeInterval: snapshotTimeout, repeats: false) { [weak self] _ in
@@ -1064,11 +1186,12 @@ final class RemoteClient {
                 // A host that is behind catches up on its own: it reads the
                 // client's version from the hello.
                 hostVersion = hello["ver"] as? String
+                sendAccountLimits()
                 if let hostVer = hello["ver"] as? String,
                    UpdateController.version(hostVer, isNewerThan: RemoteBridge.appVersion),
                    UpdateController.shared.checkNow() {
                     Log.info("remote", "\(host) runs \(hostVer), this Mac \(RemoteBridge.appVersion): updating")
-                    Toast.shared.show(L("%@ runs Qeepl %@: updating this Mac too", "\(host)", "\(hostVer)"), kind: .info, duration: 6)
+                    Toast.shared.show(L("Updating to Qeepl %2$@", "\(host)", "\(hostVer)"), kind: .info, duration: 6)
                 }
             } else {
                 let host = pendingHost ?? "the other Mac"
@@ -1102,7 +1225,7 @@ final class RemoteClient {
             flyToNextOpened = false
             Log.warn("remote", "host rejected a command: \(err)")
             if err == "unknown remote command" {
-                Toast.shared.show(L("%@ runs an older Qeepl: update it there first", "\(host)"), kind: .action, duration: 6)
+                Toast.shared.show(L("Update Qeepl on %@ first", "\(host)"), kind: .action, duration: 6)
             } else {
                 Toast.shared.show(L("%@: %@", "\(host)", "\(err)"), kind: .error, duration: 5)
             }
@@ -1119,10 +1242,21 @@ final class RemoteClient {
             // leave the typing going nowhere).
             let active = mirrors.first { $0.value === controller?.activeWindow }
             let hadKeys = active?.value.holdsKeyboard ?? false
+            let hostBefore = hostFrames
             removeAllMirrors()
             for w in (obj["windows"] as? [[String: Any]]) ?? [] {
                 addMirror(w)
             }
+            for (id, move) in localMoves {
+                guard let w = mirrors[id] else { continue }
+                if Self.keepsLocalMove(snapshot: w.frame, hostBefore: hostBefore[id], moved: move.to, at: move.at) {
+                    Log.info("remote", "snapshot put \(id.prefix(8)) back where it was; it keeps this Mac's move")
+                    w.frame = move.to
+                }
+            }
+            localMoves = localMoves.filter { Date().timeIntervalSince($0.value.at) < 60 }
+            // Docks with these windows are judged where the snapshot put them.
+            controller?.scheduleLinkValidation()
             if let id = active?.key, let w = mirrors[id] {
                 controller?.activateWindow(w, raise: false, focus: hadKeys)
             }
@@ -1141,16 +1275,13 @@ final class RemoteClient {
                 Log.info("remote", "snapshot refresh from \(host): \(mirrors.count) terminal(s)")
             } else if let first = mirrors.values.first {
                 sawFirstSnapshot = true
-                if flyOnFirstSnapshot {
-                    Toast.shared.show(mirrors.count == 1 ? L("Connected to %@: 1 terminal", host) : L("Connected to %@: %d terminals", host, mirrors.count), kind: .success, duration: 3.5)
-                    controller?.flyToWindow(first)
-                } else {
-                    Toast.shared.show(mirrors.count == 1 ? L("Connected to %@: 1 terminal on the minimap", host)
-                                     : L("Connected to %@: %d terminals on the minimap", host, mirrors.count), kind: .success, duration: 3.5)
-                }
+                // Short (0.4.487): the count of terminals said nothing.
+                Toast.shared.show(L("Connected to %@", Self.shortName(host)), kind: .success, duration: 3.5)
+                if flyOnFirstSnapshot { controller?.flyToWindow(first) }
             } else {
                 sawFirstSnapshot = true
-                Toast.shared.show(L("Connected to %@: no terminals there yet (Remote > New Terminal on %@)", "\(host)", "\(host)"), kind: .success, duration: 6)
+                Toast.shared.show(L("Connected to %@", Self.shortName(host)), kind: .success, duration: 6,
+                                  button: ToastButton(title: L("New Terminal")) { [weak self] in self?.requestNewTerminal() })
             }
         case "open":
             if let w = obj["window"] as? [String: Any] {
@@ -1178,14 +1309,18 @@ final class RemoteClient {
         case "frame":
             if let id = obj["id"] as? String, let w = mirrors[id],
                let x = num(obj["x"]), let y = num(obj["y"]),
-               let wd = num(obj["w"]), let h = num(obj["h"]) {
+               let wd = num(obj["w"]), let h = num(obj["h"]),
+               controller?.holdRegapFrame(w, CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))) != true {
                 applyingHostFrame = true
+                hostFrames[id] = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))
                 w.noteRemoteDrag(obj)
                 // Exactly where the host has it (0.4.140): one canvas on both Macs.
                 w.frame = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))
                 applyingHostFrame = false
                 controller?.scheduleMirrorOverlapCheck()
             }
+        case "file-part":
+            RemoteFiles.shared.receivePart(obj)
         case "geometry":
             if let id = obj["id"] as? String,
                let pane = mirrors[id]?.contentPane as? RemoteTerminalPane {
@@ -1204,6 +1339,8 @@ final class RemoteClient {
                 w.setJobs(RunningJob.list(obj["list"]), text: text.isEmpty ? nil : text)
                 Self.learnClaude(obj, mirror: w)
             }
+        case "loading":
+            if let id = obj["id"] as? String, let w = mirrors[id] { w.loading = LoadingMoment(dict: obj["loading"]) }
         case "links":
             hostLinks = (obj["pairs"] as? [[String]]) ?? []
             applyHostLinks()
@@ -1247,6 +1384,14 @@ final class RemoteClient {
                     pane.picturesArrived()
                 }
             }
+        case "dock-mode":
+            controller?.receiveDockMode(obj)
+        case "account-names":
+            // The host's names of the Claude subscriptions (17.12).
+            AccountNames.shared.receive(obj["names"], from: hostPeerID ?? connectedHost ?? "host")
+        case "account-limits":
+            // What the host knows of the subscriptions' limits (19.12).
+            AccountLimits.shared.receive(obj["limits"])
         case "claude-status":
             // Claude's line under a host terminal (host 0.4.200+).
             if let id = obj["id"] as? String, let w = mirrors[id] {
@@ -1316,7 +1461,7 @@ final class RemoteClient {
         }
         pane.onFontChange = { [weak self] change in
             guard let self, let conn = self.conn, self.connectedHost != nil else {
-                Toast.shared.show(L("Reconnect to the other Mac to change its terminal text size"), kind: .action, duration: 4)
+                Toast.shared.show(L("Reconnect to change the size"), kind: .action, duration: 4)
                 return
             }
             conn.send(change.request.merging(["cmd": "font-size", "id": id]) { _, new in new })
@@ -1324,13 +1469,12 @@ final class RemoteClient {
         let w = CanvasWindowView(id: "mirror-\(id)", kind: .remote, contentPane: pane,
                                  frame: CanvasWindowView.sanitizedFrame(
                                      NSRect(x: x, y: y, width: wd, height: h)))
+        hostFrames[id] = w.frame
         w.title = mirrorTitle((info["title"] as? String) ?? "zsh")
         if let jobs = info["jobs"] as? String, !jobs.isEmpty { w.setJobs(RunningJob.list(info["jobsList"]), text: jobs) }
         if info["hooked"] as? Bool == true { w.markHookDriven() }
-        // Working or asking right now. Done is not raised again: the person may have seen it before the reconnect.
-        if let raw = info["agent"] as? String, let state = AgentState(rawValue: raw), state == .working || state == .asking {
-            DispatchQueue.main.async { [weak w] in w?.applyAgent(state) }
-        }
+        // Working or asking right now.
+        DispatchQueue.main.async { [weak w] in w?.takeHostAgent(info) }
         if info["claude"] as? Bool == true || info["hooked"] as? Bool == true { w.remoteClaude = true }
         w.remoteCodex = info["codex"] as? Bool == true
         w.hostBadge = connectedHost ?? pendingHost
@@ -1352,6 +1496,7 @@ final class RemoteClient {
             controller.setLocked(w, true)
         }
         w.claudeStatus = (info["status"] as? [String: Any]).flatMap(ClaudeStatus.init(dict:))
+        w.loading = LoadingMoment(dict: info["loading"])
         if info["talk"] != nil {
             pane.talk = SimpleTranscript.decode(info["talk"])
             askPictures(pane.talk)
@@ -1471,4 +1616,11 @@ final class RemoteClient {
                                                      options: [.prettyPrinted, .sortedKeys]) else { return }
         try? data.write(to: hostsURL, options: .atomic)
     }
+
+    /// This Mac's docking mode changed: the host takes it (0.4.484).
+    func dockModeChanged() {
+        guard connectedHost != nil else { return }
+        conn?.send(["cmd": "dock-mode"].merging(DockMode.wire) { a, _ in a })
+    }
+
 }

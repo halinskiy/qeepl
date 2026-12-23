@@ -10,7 +10,7 @@ import AppKit
 extension CanvasViewController {
     /// The docks of `w` that a resize from `old` to `new` would break.
     func docksHoldingSize(of w: CanvasWindowView, from old: NSRect, to new: NSRect) -> [TerminalLink] {
-        guard Self.shrinks(from: old, to: new) else { return [] }
+        guard Self.shrinks(from: old, to: new), !DockMode.isNodes else { return [] }
         return allLinks.filter { link in
             guard let other = link.other(than: w.id),
                   let partner = canvasWindows.first(where: { $0.id == other }) else { return false }
