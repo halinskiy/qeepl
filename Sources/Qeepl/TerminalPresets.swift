@@ -114,7 +114,8 @@ final class TerminalPresets {
         return true
     }
 
-    private static func key(_ name: String) -> String {
+    /// How names are compared: "codex" and " Codex" are one preset.
+    static func key(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines).folding(options: [.caseInsensitive, .diacriticInsensitive],
                                                                      locale: nil)
     }

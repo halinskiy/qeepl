@@ -37,13 +37,16 @@ enum Log {
 
     static func error(_ tag: String, _ message: String) {
         write("ERROR", tag, message)
-        NSLog("Qeepl [%@] %@", tag, message)
+        NSLog("Qeepl [%@] %@", tag, Redact.secrets(in: message))
+        // Telemetry takes out what must not leave the Mac (paths, names).
         Telemetry.shared.error(tag, message)
     }
 
     private static func write(_ level: String, _ tag: String, _ message: String) {
-        let line = "\(stamp.string(from: Date())) [\(level)] [\(tag)] \(message)\n"
+        let now = Date()
         queue.async {
+            // No token, key or license in the log (26.12): agents read it back.
+            let line = "\(stamp.string(from: now)) [\(level)] [\(tag)] \(oneLine(Redact.secrets(in: message)))\n"
             if handle == nil { open() }
             guard let h = handle, let data = line.data(using: .utf8) else { return }
             do {
@@ -61,6 +64,23 @@ enum Log {
                 handle = nil
             }
         }
+    }
+
+    /// One message, one line (26.12): text from another Mac with a line break
+    /// in it would make lines of its own, dated and levelled like real ones,
+    /// and agents read the log back.
+    static func oneLine(_ message: String) -> String {
+        guard message.contains(where: \.isNewline) else { return message }
+        var out = String.UnicodeScalarView()
+        for scalar in message.unicodeScalars {
+            switch scalar {
+            case "\n": out.append(contentsOf: "\\n".unicodeScalars)
+            case "\r": out.append(contentsOf: "\\r".unicodeScalars)
+            case "\u{0B}", "\u{0C}", "\u{85}", "\u{2028}", "\u{2029}": out.append(" ")
+            default: out.append(scalar)
+            }
+        }
+        return String(out)
     }
 
     private static func open() {
@@ -95,13 +115,21 @@ enum Log {
             let size = (try? h.seekToEnd()) ?? 0
             let want: UInt64 = 262_144
             try? h.seek(toOffset: size > want ? size - want : 0)
-            guard let data = try? h.readToEnd(),
-                  let text = String(data: data, encoding: .utf8) else { return [] }
-            var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-            // The first line of a mid-file read is usually a torn fragment.
-            if size > want, lines.count > 1 { lines.removeFirst() }
-            return lines.suffix(n).map(String.init)
+            guard let data = try? h.readToEnd() else { return [] }
+            return lines(of: data, torn: size > want, count: n)
         }
+    }
+
+    /// The last `count` lines of a read from the log's end. A read that
+    /// begins mid-file may cut a character in two: decoded leniently, so the
+    /// whole tail is not lost for one torn byte (26.12: `logs` came back
+    /// empty), and the torn first line is dropped.
+    static func lines(of data: Data, torn: Bool, count: Int) -> [String] {
+        let text = String(decoding: data, as: UTF8.self)
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        // The first line of a mid-file read is usually a torn fragment.
+        if torn, lines.count > 1 { lines.removeFirst() }
+        return lines.suffix(max(1, count)).map(String.init)
     }
 }
 

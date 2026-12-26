@@ -391,7 +391,7 @@ final class WhatsNewPanel: NSView {
     private let title = NSTextField(labelWithString: L("What's New"))
     private let subtitle = NSTextField(labelWithString: "")
     let close = IconButton(symbol: IconButton.closeSymbol, label: L("Close"), motion: .turn, pointSize: IconButton.closePointSize)
-    private var clickMonitor: Any?
+    private(set) var clickMonitor: Any?
     private(set) var isOpen = false
     /// Releases opened in full (not kept across launches).
     private(set) var expanded = Set<String>()
@@ -413,12 +413,9 @@ final class WhatsNewPanel: NSView {
         layer?.shadowOpacity = 0.35
         layer?.shadowRadius = 18
 
-        title.font = NSFont.systemFont(ofSize: 20, weight: .semibold)
-        title.textColor = Theme.hudText
-        subtitle.font = NSFont.systemFont(ofSize: 13)
-        subtitle.textColor = Theme.hudText.withAlphaComponent(0.55)
+        PanelHeader.style(title: title, subtitle: subtitle)
         close.onClick = { [weak self] in self?.hide() }
-        close.toolTip = L("Close (Esc)")
+        close.setHoverTip(L("Close"), key: "Esc", after: HoverTip.pause)
 
         list.onToggle = { [weak self] version in self?.toggle(version: version) }
         scroll.documentView = list
@@ -434,10 +431,9 @@ final class WhatsNewPanel: NSView {
 
     override func layout() {
         super.layout()
-        title.frame = NSRect(x: 22, y: 18, width: bounds.width - 76, height: 26)
-        subtitle.frame = NSRect(x: 22, y: 46, width: bounds.width - 76, height: 18)
+        PanelHeader.place(title: title, subtitle: subtitle, x: 22, width: bounds.width - 76)
         close.frame = NSRect(x: bounds.width - 46, y: 14, width: 30, height: 30)
-        scroll.frame = NSRect(x: 0, y: 76, width: bounds.width, height: max(0, bounds.height - 76))
+        scroll.frame = NSRect(x: 0, y: PanelHeader.height, width: bounds.width, height: max(0, bounds.height - PanelHeader.height))
         arrange()
     }
 
@@ -501,7 +497,9 @@ final class WhatsNewPanel: NSView {
             animator().alphaValue = 1
         }
         window?.makeFirstResponder(self)
-        // A click anywhere outside closes it.
+        // A click anywhere outside closes it. One monitor: shown again while
+        // open, the first one stays (26.12: a second one was never removed).
+        guard clickMonitor == nil else { return }
         clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] e in
             guard let self, self.isOpen, e.window === self.window else { return e }
             let p = self.convert(e.locationInWindow, from: nil)
@@ -531,6 +529,7 @@ final class WhatsNewPanel: NSView {
 
 extension CanvasViewController {
     func showWhatsNew() {
+        CardMenu.current?.close()
         let panel = whatsNewPanel
         panel.load(Changelog.bundled(), current: Changelog.currentVersion)
         panel.show(in: view)

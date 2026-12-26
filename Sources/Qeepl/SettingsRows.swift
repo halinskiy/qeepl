@@ -294,6 +294,13 @@ final class SettingsRow: NSView {
         return row
     }
 
+    /// A step of a setup: done (the green check), under way (the spinner
+    /// and its words) or what it holds (a quiet value). Nothing to press.
+    static func status(_ title: String, detail: String? = nil, value: String? = nil,
+                       check: Bool = false, spinning: Bool = false) -> SettingsRow {
+        SettingsRow(title, detail: detail, control: TrailingView(value: value, check: check, spinning: spinning))
+    }
+
     /// A value to read, nothing to press.
     static func value(_ title: String, value: String) -> SettingsRow {
         SettingsRow(title, detail: nil, control: TrailingView(value: value, check: false))
@@ -366,8 +373,18 @@ final class TrailingView: NSView {
     private var parts: [NSView] = []
     private static let gap: CGFloat = 8
 
-    init(value: String?, check: Bool, theme: ColorTheme? = nil, wallpaper: Wallpaper? = nil, loading: LoadingScreen? = nil) {
+    init(value: String?, check: Bool, theme: ColorTheme? = nil, wallpaper: Wallpaper? = nil, loading: LoadingScreen? = nil,
+         spinning: Bool = false) {
         super.init(frame: .zero)
+        if spinning {
+            // Something under way: the small spinner of macOS before its words.
+            let spinner = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 16, height: 16))
+            spinner.style = .spinning
+            spinner.controlSize = .small
+            spinner.isDisplayedWhenStopped = false
+            spinner.startAnimation(nil)
+            parts.append(spinner)
+        }
         if let theme { parts.append(ThemePairView(theme)) }
         if let wallpaper { parts.append(WallpaperThumbView(wallpaper)) }
         if let loading { parts.append(LoadingThumb(loading, chosen: true, size: NSSize(width: 34, height: 22))) }
@@ -412,7 +429,7 @@ final class TrailingView: NSView {
         let h = parts.map(\.frame.height).max() ?? 0
         var x: CGFloat = 0
         for (i, p) in parts.enumerated() {
-            if i > 0 { x += parts[i - 1] is NSTextField || parts[i - 1] is ThemePairView || parts[i - 1] is WallpaperThumbView || parts[i - 1] is LoadingThumb ? Self.gap : 4 }
+            if i > 0 { x += parts[i - 1] is NSTextField || parts[i - 1] is NSProgressIndicator || parts[i - 1] is ThemePairView || parts[i - 1] is WallpaperThumbView || parts[i - 1] is LoadingThumb ? Self.gap : 4 }
             p.frame.origin = NSPoint(x: x, y: ((h - p.frame.height) / 2).rounded())
             addSubview(p)
             x += p.frame.width

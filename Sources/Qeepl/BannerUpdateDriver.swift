@@ -146,7 +146,15 @@ final class BannerUpdateDriver: NSObject, SPUUserDriver {
         // Every install goes to the newest version: a version
         // downloaded earlier is what Sparkle resumes on every later check, so
         // a release that came out meanwhile needed a second restart.
+        // The feed look before an install takes up to 6 s: the poll stops at
+        // once, and a second click meanwhile does not start another (26.12:
+        // the timer went on asking the feed and logging an install a second).
+        var installing = false
         let install = { [weak self] in
+            guard !installing else { return }
+            installing = true
+            self?.autoInstallTimer?.invalidate()
+            self?.autoInstallTimer = nil
             guard let self else { once(.install); return }
             self.installNewest(once)
         }

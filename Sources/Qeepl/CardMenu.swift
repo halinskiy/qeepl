@@ -9,6 +9,8 @@ struct CardItem {
     /// A color choice (the note's color): such a group is one row of dots.
     var swatch: NSColor? = nil
     var selected = false
+    /// Words under the pointer: why a grey item is grey (26.12).
+    var tip: String? = nil
     var action: () -> Void
 }
 
@@ -30,6 +32,10 @@ final class CardMenu: NSView {
     private(set) var swatchRows: [CardSwatchRow] = []
     private var monitors: [Any] = []
     private var resignObserver: NSObjectProtocol?
+    /// The menu bar opening (Settings, What's New, any item there) puts the
+    /// card away like a click elsewhere (26.12: the card stayed over the
+    /// Settings that opened from the menu bar).
+    private var menuObserver: NSObjectProtocol?
     private(set) var isClosing = false
     /// The spot on the canvas the card belongs to, in its host's coordinates
     /// as the person sees it now (nil: gone). A card with one rides with the
@@ -203,6 +209,10 @@ final class CardMenu: NSView {
                                                                 object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.close() }
         }
+        menuObserver = NotificationCenter.default.addObserver(forName: NSMenu.didBeginTrackingNotification,
+                                                              object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.close() }
+        }
     }
 
     /// Fingers resting on the trackpad, or lifted: no distance travelled.
@@ -226,6 +236,8 @@ final class CardMenu: NSView {
         monitors = []
         if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
         resignObserver = nil
+        if let menuObserver { NotificationCenter.default.removeObserver(menuObserver) }
+        menuObserver = nil
         if Self.current === self { Self.current = nil }
         let closed = onClose
         onClose = nil
@@ -337,6 +349,7 @@ final class CardRow: BannerControl {
         layer?.cornerRadius = 7
         setAccessibilityLabel(item.title)
         setAccessibilityEnabled(item.enabled)
+        setHoverTip(item.tip)
         let icon = CardMenu.icon(item.symbol, size: 13)
         let title = CardMenu.label(item.title, size: 13, weight: .regular, alpha: 0.92)
         let keys = CardMenu.label(item.shortcut, size: 12, weight: .regular, alpha: 0.38)
@@ -403,7 +416,7 @@ final class CardSwatch: BannerControl {
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = true
         setAccessibilityLabel(item.title)
-        toolTip = item.title
+        setHoverTip(item.title)
         restyle()
     }
     required init?(coder: NSCoder) { fatalError("not used") }

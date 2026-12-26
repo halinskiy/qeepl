@@ -83,11 +83,13 @@ struct WorldSnapshot: Equatable {
                               windows: windows, camera: camera, tasks: tasks)
         }
         guard self != old else { return nil }
-        let previous = Dictionary(uniqueKeysWithValues: old.windows.map { ($0.id, $0) })
+        // Two windows with one id (a repeated `open` from the other Mac)
+        // ended the app here (26.12): the first one counts.
+        let previous = Dictionary(old.windows.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         let ids = Set(windows.map(\.id))
         let upsert = windows.filter { previous[$0.id] != $0 }
         let removed = old.windows.map(\.id).filter { !ids.contains($0) }
-        let previousTasks = Dictionary(uniqueKeysWithValues: old.tasks.map { ($0.key, $0) })
+        let previousTasks = Dictionary(old.tasks.map { ($0.key, $0) }, uniquingKeysWith: { a, _ in a })
         let taskIDs = Set(tasks.map(\.key))
         var events: [WorldTaskEvent] = []
         for task in tasks {

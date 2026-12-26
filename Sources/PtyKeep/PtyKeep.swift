@@ -457,10 +457,15 @@ public final class PtyKeeperServer {
             stopReading(h)
             if h.buffer.count < Self.bufferCap { drainNow(h) }
             let buffered = h.buffer
-            h.buffer = Data()
             note("take \(id.prefix(8)) pid \(h.pid) with \(buffered.count) bytes read meanwhile")
-            // The taker reads from now on.
-            PtyKeep.send(c, ["ok": true, "pid": Int(h.pid), "buffered": buffered.base64EncodedString()], fd: h.fd)
+            // The taker reads from now on. The buffer goes only once the
+            // answer went out: a taker gone or too slow leaves it for the next.
+            if PtyKeep.send(c, ["ok": true, "pid": Int(h.pid), "buffered": buffered.base64EncodedString()], fd: h.fd) {
+                h.buffer = Data()
+            } else {
+                note("take \(id.prefix(8)) not sent, its \(buffered.count) bytes stay")
+                if lease < 0 { startReading(h) }
+            }
         case "drop":
             if let fd { close(fd) }
             if let id, let h = held.removeValue(forKey: id) {

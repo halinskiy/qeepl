@@ -377,7 +377,7 @@ extension CanvasViewController {
         let chosen = CanvasGrid.chosenGap
         CanvasGrid.gap = gap
         if CanvasGrid.chosenGap != chosen {
-            DockMode.changedAt = at ?? Date().timeIntervalSince1970
+            if let at { DockMode.changedAt = at } else { DockMode.changedHere() }
             if at == nil { RemoteClient.shared.dockModeChanged(); RemoteBridge.shared.dockModeChanged() }
         }
         // In Nodes mode the chosen gap waits under the wider one.
@@ -390,6 +390,23 @@ extension CanvasViewController {
         regap(from: old, animated: false)
         Log.info("grid", "gap \(Int(old)) -> \(Int(gap))")
         Telemetry.shared.track("grid_gap", ["gap": Int(gap)])
+    }
+
+    /// The gap of Nodes mode (0.4.514), the same way as `setGridGap`: it
+    /// goes to the other Mac, and in Nodes the windows part or close up to
+    /// it at once; in Default it waits for Nodes.
+    func setNodeGap(_ gap: CGFloat, at: Double? = nil) {
+        let old = CanvasGrid.gap
+        let before = CanvasGrid.nodeGap
+        CanvasGrid.nodeGap = gap
+        guard CanvasGrid.nodeGap != before else { return }
+        if let at { DockMode.changedAt = at } else { DockMode.changedHere() }
+        if at == nil { RemoteClient.shared.dockModeChanged(); RemoteBridge.shared.dockModeChanged() }
+        guard CanvasGrid.gap != old else { return }
+        regapQuietUntil = Date().addingTimeInterval(4)
+        regap(from: old, animated: false)
+        Log.info("grid", "node gap \(Int(old)) -> \(Int(CanvasGrid.gap))")
+        Telemetry.shared.track("grid_gap", ["gap": Int(CanvasGrid.gap), "mode": "nodes"])
     }
 
     func setGridFrame(_ w: CanvasWindowView, _ f: NSRect) {

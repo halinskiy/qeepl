@@ -161,6 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         // from the copy here at once, gray until it connects.
         NoteSync.shared.controller = canvas
         NoteJournal.shared.onEntry = { id, entry in NoteSync.shared.ownHistory(id, entry) }
+        NoteJournal.shared.onTimesChanged = { [weak self] id in
+            if let w = self?.canvas?.canvasWindows.first(where: { $0.id == id }) { NoteSync.shared.ownChanged(w) }
+        }
         NoteArchive.shared.onChange = { NoteSync.shared.ownArchiveChanged() }
         NoteSync.shared.restoreMirrors()
         RemoteBridge.shared.startIfEnabled()

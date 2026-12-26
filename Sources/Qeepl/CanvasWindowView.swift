@@ -77,6 +77,10 @@ final class CanvasWindowView: NSView {
     func markPictureStale() {
         pictureStaleAt = Date()
         guard motionStill != nil else { return }
+        // Zoomed out far the picture stands till the camera rests: the words
+        // are too small to tell, and the lens goes on (24.12: every change of
+        // a working window handed a pinch to AppKit, and it lagged).
+        if let c = controller, c.motionFar, motionPicture?.size == bounds.size { return }
         dropMotionPicture()
         // A picture may have let the lens move past AppKit's drawn edge.
         // Hand the visible camera back before revealing the newly changed view.
@@ -142,11 +146,21 @@ final class CanvasWindowView: NSView {
             // debounce (so the session never saved while a spinner ran) and
             // shipped a network `title` event to every subscriber.
             guard newValue != titlebar.title else { return }
-            titlebar.title = newValue
-            markPictureStale()
+            // A turn of that spinner is no change for the window's picture:
+            // a working window never had a fresh one, and zooming past it the
+            // lens gave the camera to AppKit (24.12).
+            let spinnerTurn = Self.titleWords(titlebar.title) == Self.titleWords(newValue)
+            titlebar.setTitle(newValue, spinnerTurn: spinnerTurn)
+            if !spinnerTurn { markPictureStale() }
             controller?.windowMetadataChanged()
             RemoteBridge.shared.windowTitleChanged(self)
         }
+    }
+
+    /// The title from its first letter or digit: what stands before it
+    /// (Claude's spinner, "✳" once it rests) turns on its own.
+    nonisolated static func titleWords(_ title: String) -> Substring {
+        title.drop { !$0.isLetter && !$0.isNumber }
     }
 
     var titleSearchQuery: String {

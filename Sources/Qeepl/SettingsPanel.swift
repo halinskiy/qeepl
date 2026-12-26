@@ -12,7 +12,7 @@ import QuartzCore
 /// same values (IPC `settings`, MCP `qeepl_settings`) and an open page shows them.
 
 enum SettingsPage: Equatable {
-    case root, wallpaper, theme, loading, presets, preset(Int), bot, sharing, folders, profiles, newProfile, renameProfile, deleteProfile, controls, pro, admin
+    case root, wallpaper, theme, loading, presets, preset(Int), bot, sharing, canvasSharing, folders, profiles, newProfile, renameProfile, deleteProfile, controls, pro, admin
 
     /// What Pro this page sets up; on Free it opens the Pro page instead.
     var feature: ProFeature? {
@@ -20,6 +20,7 @@ enum SettingsPage: Equatable {
         case .presets, .preset: return .presets
         case .bot: return .bot
         case .sharing: return .sharing
+        case .canvasSharing: return .canvas
         case .profiles, .newProfile, .renameProfile, .deleteProfile: return .profiles
         default: return nil
         }
@@ -39,6 +40,7 @@ enum SettingsPage: Equatable {
         case .preset(let i): return "preset:\(i)"
         case .bot: return "bot"
         case .sharing: return "sharing"
+        case .canvasSharing: return "canvas-sharing"
         case .folders: return "folders"
         case .profiles: return "profiles"
         case .newProfile: return "new-profile"
@@ -52,7 +54,7 @@ enum SettingsPage: Equatable {
 
     init?(name: String) {
         if name.hasPrefix("preset:"), let i = Int(name.dropFirst(7)) { self = .preset(i); return }
-        let all: [SettingsPage] = [.root, .wallpaper, .theme, .loading, .presets, .bot, .sharing, .folders, .profiles, .newProfile,
+        let all: [SettingsPage] = [.root, .wallpaper, .theme, .loading, .presets, .bot, .sharing, .canvasSharing, .folders, .profiles, .newProfile,
                                    .renameProfile, .deleteProfile, .controls, .pro, .admin]
         guard let page = all.first(where: { $0.name == name }) else { return nil }
         self = page
@@ -74,7 +76,7 @@ enum SettingsPage: Equatable {
 final class SettingsPanel: NSView, CursorProviding {
     static let width: CGFloat = 420
     static let margin: CGFloat = 12
-    static let header: CGFloat = 76
+    static let header = PanelHeader.height
     /// How far each card under the top one shows on its left, how much
     /// smaller and how much darker it gets per step.
     static let step: CGFloat = 22
@@ -92,7 +94,20 @@ final class SettingsPanel: NSView, CursorProviding {
 
     // What the pages remember while the panel is open.
     var botLink: URL?
-    var botStatus: String?
+    /// The bot's setup, step by step: @BotFather opened, the token pasted
+    /// (kept here only, until Connect checks it), checked and its name,
+    /// Start pressed in Telegram, the last thing that failed.
+    var botOpened = false
+    var botToken: String?
+    var botChecking = false
+    var botName: String?
+    var botWaiting = false
+    var botError: String?
+    /// Sharing's setup the same way: Cloudflare opened, the token pasted,
+    /// the step under way (`sharingStatus`), the last failure.
+    var sharingOpened = false
+    var sharingToken: String?
+    var sharingError: String?
     var sharingStatus: String?
     /// The Pro page's last word: waiting for the payment, a key that failed.
     var proStatus: String?
@@ -286,11 +301,12 @@ final class SettingsPanel: NSView, CursorProviding {
         case .theme: return L("Color Theme")
         case .loading: return L("Animation")
         case .presets: return L("Terminal Presets")
-        case .preset(let i):
-            let name = presets.rows.indices.contains(i) ? presets.rows[i].name : ""
+        case .preset(let id):
+            let name = presets.index(ofID: id).map { presets.rows[$0].name } ?? ""
             return name.isEmpty ? L("New Preset") : name
         case .bot: return Self.botTitle
         case .sharing: return L("Note Sharing")
+        case .canvasSharing: return L("Canvas Sharing")
         case .folders: return L("Folder Access")
         case .profiles: return L("Profiles")
         case .newProfile: return L("New Profile")
@@ -511,7 +527,7 @@ final class SettingsPanel: NSView, CursorProviding {
         let now = stateSignature
         if now != signature {
             signature = now
-            rebuild { [.root, .bot, .sharing, .folders, .profiles].contains($0) }
+            rebuild { [.root, .bot, .sharing, .canvasSharing, .folders, .profiles].contains($0) }
         } else if groundSignature != drawnGround {
             rebuildGround()
         } else {
@@ -526,15 +542,17 @@ final class SettingsPanel: NSView, CursorProviding {
         rebuild { pages.contains($0) }
     }
 
+    /// The docking mode too: Window Gap is the gap of the mode (0.4.514),
+    /// and the other Mac or an agent may switch it.
     private var groundSignature: String {
-        "\(QeeplSettings.background.rawValue)#\(QeeplSettings.wallpaper)#\(Wallpaper.own?.file?.lastPathComponent ?? "")#\(QeeplSettings.loadingScreen)#\(QeeplSettings.loadingAnimation)"
+        "\(DockMode.current.rawValue)#\(QeeplSettings.background.rawValue)#\(QeeplSettings.wallpaper)#\(Wallpaper.own?.file?.lastPathComponent ?? "")#\(QeeplSettings.loadingScreen)#\(QeeplSettings.loadingAnimation)"
     }
 
     private var stateSignature: String {
         let client = RemoteClient.shared
         var parts = client.discovered.map(\.name) + client.awayHosts
         parts.append(client.connectedHost ?? "")
-        parts.append("\(Self.botIsSetUp)#\(Self.botDetail)#\(Self.hasFullDiskAccess)#\(NoteShare.shared.isSetUp)#\(NoteShare.shared.isEnabled)")
+        parts.append("\(Self.botIsSetUp)#\(Self.botDetail)#\(Self.hasFullDiskAccess)#\(NoteShare.shared.isSetUp)#\(NoteShare.shared.isEnabled)#\(CanvasShare.enabled)")
         parts.append("\(Licensing.shared.access)#\(Licensing.shared.waitingNonce != nil)#\(proStatus ?? "")")
         parts.append("\(TelegramBot.shared.pairingCode != nil)")
         if let session = canvas?.session { parts += session.profiles.map(\.name) + [session.activeProfileID] }
@@ -623,17 +641,12 @@ final class SettingsCard: NSView {
         layer?.shadowRadius = 18
 
         titleLabel.stringValue = title
-        titleLabel.font = .systemFont(ofSize: 20, weight: .semibold)
-        titleLabel.textColor = Theme.hudText
-        titleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.stringValue = subtitle
-        subtitleLabel.font = .systemFont(ofSize: 13)
-        subtitleLabel.textColor = Theme.hudText.withAlphaComponent(0.55)
-        subtitleLabel.lineBreakMode = .byTruncatingTail
+        PanelHeader.style(title: titleLabel, subtitle: subtitleLabel)
         closeButton.onClick = { [weak self] in self?.onClose?() }
-        closeButton.toolTip = isRoot ? L("Close (Esc)") : L("Close")
+        closeButton.setHoverTip(L("Close"), key: isRoot ? "Esc" : nil, after: HoverTip.pause)
         backButton?.onClick = { [weak self] in self?.onBack?() }
-        backButton?.toolTip = L("Back (Esc)")
+        backButton?.setHoverTip(L("Back"), key: "Esc", after: HoverTip.pause)
 
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -662,8 +675,7 @@ final class SettingsCard: NSView {
         let w = bounds.width
         let x: CGFloat = backButton == nil ? 22 : 50
         backButton?.frame = NSRect(x: 14, y: 16, width: 30, height: 30)
-        titleLabel.frame = NSRect(x: x, y: 18, width: w - x - 60, height: 26)
-        subtitleLabel.frame = NSRect(x: x, y: 46, width: w - x - 60, height: 18)
+        PanelHeader.place(title: titleLabel, subtitle: subtitleLabel, x: x, width: w - x - 60)
         closeButton.frame = NSRect(x: w - 46, y: 14, width: 30, height: 30)
         scroll.frame = NSRect(x: 0, y: SettingsPanel.header, width: w, height: max(0, bounds.height - SettingsPanel.header))
         dimmer.frame = bounds
@@ -701,7 +713,7 @@ final class PassView: NSView {
 /// What a page is made of, top to bottom.
 enum SettingsBlock {
     /// `step` is a line of numbered steps: plain, close to the next one.
-    enum Tone { case quiet, plain, connected, done, step }
+    enum Tone { case quiet, plain, error }
     /// A section title (or none) over a rounded group of rows.
     case section(String?, [SettingsRow])
     case presetList(PresetListView)
@@ -772,37 +784,15 @@ final class SettingsPageView: NSView {
                 self.tiles.append(tiles)
                 y += tiles.frame.height + 22
             case .text(let s, let tone):
-                let mark: NSView? = switch tone {
-                case .connected: {
-                    let d = NSView(frame: NSRect(x: 0, y: 0, width: 7, height: 7))
-                    d.wantsLayer = true
-                    d.layer?.backgroundColor = Palette.success.dark.cgColor
-                    d.layer?.cornerRadius = 3.5
-                    return d
-                }()
-                case .done: NSImageView(image: SettingsRow.checkImage)
-                default: nil
-                }
-                let shift: CGFloat = tone == .connected ? 13 : tone == .done ? 32 : 0
                 let label = NSTextField(wrappingLabelWithString: s)
                 label.font = .systemFont(ofSize: 12.5)
-                label.textColor = tone == .quiet ? Palette.ink.withAlphaComponent(0.55) : Palette.ink.withAlphaComponent(0.85)
+                label.textColor = tone == .quiet ? Palette.ink.withAlphaComponent(0.55)
+                    : tone == .error ? Palette.error.dark : Palette.ink.withAlphaComponent(0.85)
                 label.isSelectable = false
-                let lw = tw - shift
-                let h = ceil(label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: lw, height: .greatestFiniteMagnitude)).height ?? 16)
-                var ly = y
-                if tone == .done { ly = y + max(0, (22 - h) / 2) }
-                label.frame = NSRect(x: tx + shift, y: ly, width: lw, height: h)
+                let h = ceil(label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: tw, height: .greatestFiniteMagnitude)).height ?? 16)
+                label.frame = NSRect(x: tx, y: y, width: tw, height: h)
                 addSubview(label)
-                if let mark {
-                    if tone == .done {
-                        mark.frame = NSRect(x: tx, y: y + max(0, (h - 22) / 2), width: 22, height: 22)
-                    } else {
-                        mark.frame.origin = NSPoint(x: tx, y: (SettingsRow.inkMiddle(of: label) - 3.5).rounded(.toNearestOrEven))
-                    }
-                    addSubview(mark)
-                }
-                y += max(h, tone == .done ? 22 : 0) + (tone == .step ? 4 : 14)
+                y += h + 14
             case .buttons(let buttons):
                 var x = tx, h: CGFloat = 0
                 for b in buttons {
@@ -865,25 +855,43 @@ final class SettingsPageView: NSView {
 @MainActor
 final class PresetsEditor {
     private(set) var rows: [TerminalPreset] = []
+    /// Each row's own id, in the order of `rows`: a preset's page
+    /// (`SettingsPage.preset`) names its row by id, so an agent's change to
+    /// the list while the page is open never turns it to another preset
+    /// (26.12). Fresh rows from the store count 0, 1, 2...
+    private(set) var ids: [Int] = []
+    private var nextID = 0
+    /// The id of each preset as the store has it, by `TerminalPresets.key`.
+    private var storeIDs: [String: Int] = [:]
     /// Our own save: the store's notice must not reload the half-filled row.
     private var saving = false
     var onChange: (() -> Void)?
     private var observer: NSObjectProtocol?
 
     init() {
-        rows = TerminalPresets.shared.presets
+        reload()
         observer = NotificationCenter.default.addObserver(forName: TerminalPresets.didChange, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.storeChanged() }
         }
     }
 
     /// The rows from the store.
-    func reload() { rows = TerminalPresets.shared.presets }
+    func reload() {
+        rows = TerminalPresets.shared.presets
+        ids = Array(rows.indices)
+        nextID = rows.count
+        rememberStoreIDs()
+    }
+
+    /// The row with this id now, nil once it is gone.
+    func index(ofID id: Int) -> Int? { ids.firstIndex(of: id) }
 
     /// A new empty row at the end; its index.
     @discardableResult
     func addRow() -> Int {
         rows.append(TerminalPreset(name: "", command: ""))
+        ids.append(nextID)
+        nextID += 1
         return rows.count - 1
     }
 
@@ -902,6 +910,7 @@ final class PresetsEditor {
     func remove(row: Int) {
         guard rows.indices.contains(row) else { return }
         rows.remove(at: row)
+        ids.remove(at: row)
         save()
     }
 
@@ -910,11 +919,12 @@ final class PresetsEditor {
     func move(_ picked: IndexSet, to target: Int) {
         let moving = picked.filter { rows.indices.contains($0) }
         guard !moving.isEmpty else { return }
-        let carried = moving.map { rows[$0] }
-        var rest = rows.enumerated().filter { !moving.contains($0.offset) }.map(\.element)
+        let carried = moving.map { (rows[$0], ids[$0]) }
+        var rest = rows.indices.filter { !moving.contains($0) }.map { (rows[$0], ids[$0]) }
         let at = target - moving.filter { $0 < target }.count
         rest.insert(contentsOf: carried, at: max(0, min(at, rest.count)))
-        rows = rest
+        rows = rest.map(\.0)
+        ids = rest.map(\.1)
         save()
     }
 
@@ -922,13 +932,40 @@ final class PresetsEditor {
         saving = true
         defer { saving = false }
         TerminalPresets.shared.replaceAll(rows)
+        rememberStoreIDs()
+    }
+
+    /// Which row each stored preset is: the first finished row of each name,
+    /// as `replaceAll` keeps it.
+    private func rememberStoreIDs() {
+        storeIDs = [:]
+        for (row, id) in zip(rows, ids) where Self.finished(row) {
+            let key = TerminalPresets.key(row.name)
+            if storeIDs[key] == nil { storeIDs[key] = id }
+        }
+    }
+
+    private static func finished(_ p: TerminalPreset) -> Bool {
+        !p.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !p.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func storeChanged() {
-        // An agent changed the list (IPC, MCP) while the panel is open.
+        // An agent changed the list (IPC, MCP) while the panel is open: each
+        // preset keeps the id it had, a new one gets a new id.
         guard !saving else { return }
-        let unfinished = rows.filter { $0.name.isEmpty || $0.command.isEmpty }
-        rows = TerminalPresets.shared.presets + unfinished
+        let unfinished = zip(rows, ids).filter { !Self.finished($0.0) }
+        var used = Set(unfinished.map(\.1)), next: [(TerminalPreset, Int)] = []
+        for p in TerminalPresets.shared.presets {
+            let id: Int
+            if let known = storeIDs[TerminalPresets.key(p.name)], !used.contains(known) { id = known } else { id = nextID; nextID += 1 }
+            used.insert(id)
+            next.append((p, id))
+        }
+        next += unfinished
+        rows = next.map(\.0)
+        ids = next.map(\.1)
+        rememberStoreIDs()
         onChange?()
     }
 }

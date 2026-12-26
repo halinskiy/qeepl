@@ -77,7 +77,14 @@ enum ServerPaste {
                 p.standardOutput = out
                 p.standardError = err
                 let input = Pipe()
-                if let file = item.file, let handle = try? FileHandle(forReadingFrom: file) {
+                if let file = item.file {
+                    // A file that cannot be read is not sent: with the pipe
+                    // in its place and nothing ever closing it, the server's
+                    // `cat` waited and the paste never ended (26.12).
+                    guard let handle = try? FileHandle(forReadingFrom: file) else {
+                        DispatchQueue.main.async { done(paths, "cannot read \(file.lastPathComponent)") }
+                        return
+                    }
                     p.standardInput = handle
                 } else {
                     p.standardInput = input

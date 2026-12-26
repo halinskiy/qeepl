@@ -6,6 +6,9 @@ import Darwin
 /// through NSPasteboard. All filesystem work runs on a utility queue.
 enum RemoteFileTransfer {
     static let version = 1
+    /// A host that takes a batch without pasting it (`quiet`, 0.4.515) says
+    /// `fileQuiet` in its hello.
+    static let quietVersion = 1
     static let chunkBytes = 262_144
     static let maxFiles = 64
     static let maxFileBytes = 1_073_741_824
@@ -201,6 +204,8 @@ final class RemoteFileTransferHostSession {
     // batch, rather than letting an async commit target a replacement pane.
     private weak var targetObject: AnyObject?
     private var processing = false
+    /// This batch pastes nothing: the sender puts the paths into its own words.
+    private var quiet = false
 
     init(root: URL, queue: DispatchQueue = DispatchQueue(label: "qeepl.file-receiver", qos: .utility),
          timeout: TimeInterval = RemoteFileTransfer.timeout,
@@ -225,6 +230,7 @@ final class RemoteFileTransferHostSession {
             activeID = id
             target = request["id"] as? String ?? ""
             targetObject = resolveTarget(target)
+            quiet = request["quiet"] as? Bool == true
         }
         guard activeID == id, !processing else {
             fail(id, "Invalid or overlapping file transfer")
@@ -254,7 +260,7 @@ final class RemoteFileTransferHostSession {
                     if ack["step"] as? String == "complete" {
                         guard let paths = ack["paths"] as? [String],
                               let text = try? RemoteFileTransfer.pasteText(for: paths),
-                              self.targetStillAvailable(), self.paste(self.target, text) else {
+                              self.targetStillAvailable(), self.quiet || self.paste(self.target, text) else {
                             self.fail(id, "The destination terminal is closed, locked or frozen; nothing was pasted")
                             return
                         }
@@ -265,6 +271,7 @@ final class RemoteFileTransferHostSession {
                         self.deadline = nil
                         self.activeID = nil
                         self.targetObject = nil
+                        self.quiet = false
                         self.generation += 1
                     }
                     self.respond(ack)
@@ -290,6 +297,7 @@ final class RemoteFileTransferHostSession {
         activeID = nil
         targetObject = nil
         processing = false
+        quiet = false
         queue.async { [receiver] in receiver.cancel() }
     }
 
@@ -367,6 +375,9 @@ final class RemoteFileTransferSender {
     private let completed: ([String]) -> Void
     private let failed: (String) -> Void
     private let progress: (Int, Int) -> Void
+    /// The host keeps the files and only says their paths, pasting nothing
+    /// (0.4.515: the bot puts them into its own words).
+    private let quiet: Bool
     private var sources: [RemoteTransferSource] = []
     private var index = 0
     private var offset = 0
@@ -378,12 +389,13 @@ final class RemoteFileTransferSender {
     private var deadline: DispatchWorkItem?
     private var lastProgress = Date.distantPast
 
-    init(urls: [URL], target: String, timeout: TimeInterval = RemoteFileTransfer.timeout,
+    init(urls: [URL], target: String, quiet: Bool = false, timeout: TimeInterval = RemoteFileTransfer.timeout,
          send: @escaping ([String: Any]) -> Void,
          completed: @escaping ([String]) -> Void, failed: @escaping (String) -> Void,
          progress: @escaping (Int, Int) -> Void = { _, _ in }) {
         self.urls = urls
         self.target = target
+        self.quiet = quiet
         self.timeout = timeout
         self.send = send
         self.completed = completed
@@ -403,8 +415,10 @@ final class RemoteFileTransferSender {
                 guard totalBytes <= RemoteFileTransfer.maxBatchBytes else {
                     throw RemoteFileTransfer.Failure("A file drop cannot exceed 2 GB")
                 }
-                transmit(["cmd": "file-begin", "id": target,
-                          "files": sources.map { ["name": $0.url.lastPathComponent, "size": $0.size] as [String: Any] }], expecting: "begin")
+                var begin: [String: Any] = ["cmd": "file-begin", "id": target,
+                                            "files": sources.map { ["name": $0.url.lastPathComponent, "size": $0.size] as [String: Any] }]
+                if quiet { begin["quiet"] = true }
+                transmit(begin, expecting: "begin")
             } catch { fail(error.localizedDescription) }
         }
     }

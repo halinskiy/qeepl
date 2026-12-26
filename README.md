@@ -125,7 +125,7 @@ Claude, docked to a note, plans a release as tasks and works through them. Befor
 
 **Other Macs, servers and your phone**
 
-- A second Mac connects in Settings > Macs. Its windows stand at the same places on both Macs, which share one canvas. What you type in them runs on that Mac, and notes sync both ways. File > New Terminal On starts a terminal on the other Mac or on an ssh host.
+- A second Mac connects in Settings > Macs. Its windows stand at the same places on both Macs, which share one canvas. What you type in them runs on that Mac, and notes sync both ways. File > New Terminal On starts a terminal on the other Mac or on an ssh host. The two Macs pair once: both show the same 6-digit code, and after that they talk over an encrypted link with a key of their own.
 - Claude Code on a server over ssh gets the simple view too. ⌘V pastes a picture or copied files to it: Qeepl puts them on the server and pastes their paths.
 - The Telegram bot Dmitry Manager, which you create with `@BotFather` and connect in Settings, tells you when an agent waits while you are away from your Macs, and lets you answer from the chat.
 
@@ -153,7 +153,7 @@ Shells are not started by Qeepl itself but by its pty keeper, a launchd job that
 | --- | --- | --- |
 | Diagnostics | Crash reports, errors, counters and timings, the Mac model, the macOS version and the Mac's name. Never window titles, file paths, clipboard contents or keystrokes | Always, to Qeepl's own telemetry server |
 | Updates | A request for the update feed on GitHub Pages and the download from GitHub Releases | When Qeepl looks for a new version |
-| Your other Mac | Terminal output, what you type into its windows, notes | Only after you connect the Macs in Settings, directly between them |
+| Your other Mac | Terminal output, what you type into its windows, notes | Only after you pair the Macs in Settings, directly between them over an encrypted link |
 | Shared notes and windows | The text of a shared note, comments and who is viewing it. Pictures of the windows you share while guests watch, and the guests' pointers. While sharing is set up, a Mac you are using also tells your Worker once a minute that you are there, so the Telegram bot knows when you are away | Only for what you share, to your own Cloudflare Worker. Nothing of the canvas is kept there |
 | Telegram | One line notices, and a screenshot of a window when you ask for one | Only if you set up the bot |
 | License | Your license key and an install ID | Only when you enter a license key |

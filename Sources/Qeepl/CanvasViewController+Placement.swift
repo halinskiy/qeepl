@@ -168,7 +168,14 @@ extension CanvasViewController {
             }
             if let other = request["swap"] as? String {
                 guard let o = windowByID(other), o !== w else { return ["ok": false, "error": "window to swap with not found"] }
-                guard !o.isLocked || idleLocked(o), !o.isClosing else { return ["ok": false, "error": "that window is locked and was used in the last 30 minutes"] }
+                // The checks of any other move (26.12): a docked window or one
+                // the person is dragging keeps its place too.
+                guard mayGiveUpPlace(o) else {
+                    let why = o.isLinked ? "that window is docked; undock it first"
+                        : o.isBeingDragged ? "that window is being dragged"
+                        : o.isClosing ? "that window is closing" : "that window is locked and was used in the last 30 minutes"
+                    return ["ok": false, "error": why]
+                }
                 var slot = CanvasGrid.slot(nearest: o.frame)
                 let own = CanvasGrid.slot(nearest: w.frame)
                 slot.cols = own.cols

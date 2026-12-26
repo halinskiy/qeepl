@@ -37,7 +37,7 @@ extension CanvasShare {
     }
 
     func letType(_ guest: String, in w: CanvasWindowView) {
-        guard guests.contains(where: { $0.id == guest }), shownWindows().contains(where: { $0 === w }), Self.takesTyping(w) else { return }
+        guard Self.allows(.type), guests.contains(where: { $0.id == guest }), shownWindows().contains(where: { $0 === w }), Self.takesTyping(w) else { return }
         stopTyping()
         typing = Typing(guest: guest, window: w.id, at: Date())
         Log.info("share", "a guest may type in \(w.id.prefix(8))")
@@ -60,6 +60,7 @@ extension CanvasShare {
     @discardableResult
     func checkTyping(now: Date = Date()) -> CanvasWindowView? {
         guard let t = typing else { return nil }
+        guard Self.allows(.type) else { stopTyping(L("Guest typing is off")); return nil }
         guard guests.contains(where: { $0.id == t.guest }) else { stopTyping(L("The guest left, typing is off")); return nil }
         guard let w = shownWindows().first(where: { $0.id == t.window }), Self.takesTyping(w) else {
             stopTyping(L("Guest typing is off"))
@@ -176,23 +177,26 @@ extension CanvasViewController {
         let share = CanvasShare.shared
         guard CanvasShare.takesTyping(w) else { return [] }
         if let g = share.typist(of: w) { return [stopTypingItem(g)] }
+        guard CanvasShare.allows(.type) else {
+            return [CardItem(title: L("Let a Guest Type"), symbol: "keyboard", enabled: false, tip: L("Guest typing is off")) {}]
+        }
         guard !share.guests.isEmpty else {
             return [CardItem(title: L("Let a Guest Type (nobody is here)"), symbol: "keyboard", enabled: false) {}]
         }
         return share.guests.prefix(6).map { g in
-            CardItem(title: L("Let %@ Type…", share.name(of: g)), symbol: "keyboard") { [weak self, weak w] in
+            CardItem(title: L("Let %@ Type…", share.label(of: g)), symbol: "keyboard") { [weak self, weak w] in
                 if let w { self?.askToLetType(g, in: w) }
             }
         }
     }
 
     func stopTypingItem(_ g: CanvasShare.Guest) -> CardItem {
-        CardItem(title: L("Stop %@ Typing", CanvasShare.shared.name(of: g)), symbol: "xmark") { CanvasShare.shared.stopTyping() }
+        CardItem(title: L("Stop %@ Typing", CanvasShare.shared.label(of: g)), symbol: "xmark") { CanvasShare.shared.stopTyping() }
     }
 
     private func askToLetType(_ g: CanvasShare.Guest, in w: CanvasWindowView) {
         guard let window = view.window else { return }
-        let alert = NSAlert(), name = CanvasShare.shared.name(of: g)
+        let alert = NSAlert(), name = CanvasShare.shared.label(of: g)
         alert.messageText = L("Let %@ type in “%@”?", name, w.title)
         alert.informativeText = L("A terminal is your whole Mac: they can run any command, read your files and answer the agent for you. Only this guest, only this window. It ends when they leave, when your screen locks, or with a click on their name in the window's header.")
         alert.addButton(withTitle: L("Let Type"))

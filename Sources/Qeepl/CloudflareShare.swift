@@ -3,7 +3,7 @@ import CryptoKit
 import Security
 
 /// Share Note on anyone's Mac (0.4.154). My Macs publish on my worker
-/// (`notes.shareKey` in their settings). Everyone else connects their own free
+/// (the share key, in their Keychain since 26.12). Everyone else connects their own free
 /// Cloudflare account once: Qeepl opens the token page with the right
 /// permissions ticked, the person pastes the token, and Qeepl puts the same
 /// notes worker (`share-worker/src/index.js`, bundled as share-worker.js) on
@@ -61,7 +61,7 @@ enum CloudflareShare {
 
     static func save(_ r: Result, token: String) {
         UserDefaults.standard.set(r.endpoint, forKey: endpointDefaults)
-        UserDefaults.standard.set(r.key, forKey: NoteShare.keyDefaults)
+        NoteShare.shared.saveKey(r.key)
         UserDefaults.standard.set(r.hash, forKey: hashDefaults)
         Keychain.set(token)
     }
@@ -110,7 +110,7 @@ enum CloudflareShare {
         // workers.dev name: a new account has none yet.
         var sub = (try? await cf.call("GET", "/accounts/\(id)/workers/subdomain") as? [String: Any])?["subdomain"] as? String
         if sub == nil || sub?.isEmpty == true {
-            progress(L("Choosing your workers.dev address…"))
+            progress(L("Choosing an address…"))
             for _ in 0..<5 where sub == nil {
                 let name = "qeepl-" + randomString(6, alphabet: "abcdefghijklmnopqrstuvwxyz0123456789")
                 if let r = try? await cf.call("PUT", "/accounts/\(id)/workers/subdomain", json: ["subdomain": name]) as? [String: Any] {
@@ -129,7 +129,7 @@ enum CloudflareShare {
         }
         guard let ns else { throw Failure(message: L("Cloudflare did not create the notes storage")) }
         // The worker, with migrations on its first upload only.
-        progress(L("Putting the notes page on your Cloudflare…"))
+        progress(L("Uploading the notes page…"))
         let key = key ?? randomString(48, alphabet: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
         do {
             try await cf.upload(account: id, script: script, source: source, namespace: ns, key: key, migrate: true)
@@ -140,7 +140,7 @@ enum CloudflareShare {
                               json: ["enabled": true, "previews_enabled": false])
         let endpoint = "https://\(script).\(sub).workers.dev"
         if waitForAddress {
-            progress(L("Waiting for Cloudflare to publish your address…"))
+            progress(L("Waiting for the address…"))
             try await waitUntilAnswers(endpoint: endpoint, key: key, session: session)
         }
         return Result(endpoint: endpoint, key: key, hash: hash(source))
@@ -223,7 +223,7 @@ enum CloudflareShare {
             let errors = (obj["errors"] as? [[String: Any]] ?? []).compactMap { $0["message"] as? String }
             let text = errors.joined(separator: "; ")
             if text.localizedCaseInsensitiveContains("authentication") || text.localizedCaseInsensitiveContains("invalid api token") {
-                throw Failure(message: L("Cloudflare did not accept this token. Create a new one with the Open Cloudflare button."))
+                throw Failure(message: L("Cloudflare did not accept the token. Make a new one with Open."))
             }
             throw Failure(message: text.isEmpty ? L("Cloudflare refused the request") : "Cloudflare: \(text)")
         }

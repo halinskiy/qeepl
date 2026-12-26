@@ -10,6 +10,26 @@ final class TitlebarView: NSView, CursorProviding {
     /// Notes show only the close dot and a quiet title (0.4.79).
     var showsIcon = true { didSet { icon.isHidden = !showsIcon } }
     var title: String = "" { didSet { updateTitle() } }
+
+    /// New words, or a turn of Claude's spinner before the same words: that
+    /// draws no new picture of the window, not even the layout it asks for
+    /// (24.12, `CanvasWindowView.title`).
+    func setTitle(_ value: String, spinnerTurn: Bool) {
+        settingSpinner = spinnerTurn
+        defer { settingSpinner = false }
+        title = value
+    }
+    private var settingSpinner = false
+    /// Layout was asked for by a turn of the spinner, and by nothing else.
+    private var layoutForSpinner = false
+    private var layoutForOther = false
+    override var needsLayout: Bool {
+        get { super.needsLayout }
+        set {
+            if newValue { if settingSpinner { layoutForSpinner = true } else { layoutForOther = true } }
+            super.needsLayout = newValue
+        }
+    }
     /// Light note cards need dark chrome text (0.4.76).
     var textColor: NSColor = Theme.titlebarText {
         didSet { updateTitle(); icon.color = textColor.withAlphaComponent(0.6); hostChip.plainInk = textColor }
@@ -56,7 +76,7 @@ final class TitlebarView: NSView, CursorProviding {
             text.addAttributes([.backgroundColor: Palette.searchMatch,
                                 .foregroundColor: Palette.shade], range: range)
         }
-        label.attributedStringValue = text
+        if settingSpinner { label.setQuietly(text) } else { label.attributedStringValue = text }
         // The field is as wide as its words: a longer title needs a wider
         // field, or it stays cut to the old width ("Лин…", 23.12).
         needsLayout = true
@@ -302,7 +322,7 @@ final class TitlebarView: NSView, CursorProviding {
                 let name = g.name.count > 14 ? g.name.prefix(13) + "…" : g.name[...]
                 guestChip.text = L("%@ can type", String(name))
                 guestChip.fill = g.color
-                guestChip.toolTip = L("%@ can type here from the shared canvas. Click to stop.", g.name)
+                guestChip.setHoverTip(L("%@ can type here from the shared canvas. Click to stop.", g.name), after: HoverTip.pause)
             }
             needsLayout = true
         }
@@ -403,7 +423,7 @@ final class TitlebarView: NSView, CursorProviding {
         size.font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium)
         size.alignment = .right
         size.isHidden = true
-        size.toolTip = L("Note size. Qeepl takes a note of up to %@ in one write", NoteSize.format(NoteSize.limit))
+        size.setHoverTip(L("Note size. Qeepl takes a note of up to %@ in one write", NoteSize.format(NoteSize.limit)), after: HoverTip.pause)
         addSubview(memory)
         addSubview(size)
         guestChip.staysOpen = true
@@ -456,7 +476,10 @@ final class TitlebarView: NSView, CursorProviding {
     override func layout() {
         super.layout()
         // Its look changed: the window's picture is drawn again (MotionPictures).
-        enclosingCanvasWindow?.markPictureStale()
+        let spinnerOnly = layoutForSpinner && !layoutForOther
+        layoutForSpinner = false
+        layoutForOther = false
+        if !spinnerOnly { enclosingCanvasWindow?.markPictureStale() }
         closeButton.frame = NSRect(x: 10, y: (bounds.height - 12) / 2, width: 12, height: 12)
         icon.frame = NSRect(x: 30, y: (bounds.height - 14) / 2, width: 16, height: 14)
         let inset: CGFloat = 52
@@ -760,6 +783,14 @@ final class DrawnLabel: NSView {
         invalidateIntrinsicContentSize()
         needsDisplay = true
         enclosingCanvasWindow?.markPictureStale()
+    }
+
+    /// New words the window's picture need not show (a turn of Claude's
+    /// spinner in a title): drawn on the screen, the picture stays.
+    func setQuietly(_ value: NSAttributedString) {
+        attributed = value
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
     }
 }
 

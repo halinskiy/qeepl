@@ -127,6 +127,43 @@ enum SSHSession {
         }
         return nil
     }
+
+    /// The options of `connectionArguments` (without "ssh"), less port
+    /// forwarding: -L, -R, -D, -W and the *Forward keywords of -o (26.12). A
+    /// second, quiet ssh beside the terminal's own must not bind its ports
+    /// again, and -W would turn it into a pipe to another host instead of
+    /// running its command. Flags in one word keep the rest ("-NL 80:h:80"
+    /// stays "-N"). The destination and what follows it stay as they are.
+    static func withoutForwarding(_ args: [String]) -> [String] {
+        let valued = Set("BbcDEeFIiJLlmOoPpQRSWw"), forwarding = Set("LRDW")
+        let keywords: Set<String> = ["localforward", "remoteforward", "dynamicforward"]
+        var out: [String] = []
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            guard arg != "--", arg.hasPrefix("-"), arg.count > 1 else {
+                out += args[i...]
+                break
+            }
+            let flags = Array(arg.dropFirst())
+            guard let at = flags.firstIndex(where: { valued.contains($0) }) else {
+                out.append(arg)
+                i += 1
+                continue
+            }
+            let inline = at < flags.count - 1
+            let value = inline ? String(flags[(at + 1)...]) : (i + 1 < args.count ? args[i + 1] : "")
+            let keyword = value.prefix { $0 != "=" && !$0.isWhitespace }.lowercased()
+            if forwarding.contains(flags[at]) || (flags[at] == "o" && keywords.contains(keyword)) {
+                if at > 0 { out.append("-" + String(flags[..<at])) }
+            } else {
+                out.append(arg)
+                if !inline, i + 1 < args.count { out.append(args[i + 1]) }
+            }
+            i += inline ? 1 : 2
+        }
+        return out
+    }
 }
 
 struct SSHAgentSession {

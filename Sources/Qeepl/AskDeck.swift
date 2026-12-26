@@ -54,6 +54,14 @@ struct AskCard: Equatable {
         }
         return out
     }
+
+    /// Whether the screen still asks what this card showed: the same
+    /// question, command and answers. A digit sent after the screen moved on
+    /// answered a question the person never saw (26.12).
+    func stillAsked(in now: [AskCard]) -> Bool {
+        now.contains { $0.windowID == windowID && $0.kind == kind && $0.question == question
+            && $0.detail == detail && $0.options.map(\.label) == options.map(\.label) }
+    }
 }
 
 /// Reads the prompt Claude Code draws at the bottom of its screen: a question
@@ -488,7 +496,7 @@ final class AskCardView: NSView {
         detail.textColor = Palette.ink.withAlphaComponent(0.68)
         detail.maximumNumberOfLines = 3
         closeButton.onClick = { [weak self] in self?.onClose?() }
-        closeButton.toolTip = L("Hide this question")
+        closeButton.setHoverTip(L("Hide this question"), after: HoverTip.pause)
         for v in [who, count, question, detail, closeButton] { addSubview(v) }
     }
 
@@ -617,7 +625,7 @@ final class AskURLLink: NSView {
         label.isSelectable = false
         addSubview(label)
         paint()
-        toolTip = text
+        setHoverTip(text)
         onClick = { [url] in Self.open(url) }
         showsHandCursor()
         addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
@@ -713,7 +721,7 @@ final class AskPill: NSView {
             ? (option.recommended ? Palette.success.light : option.danger ? Palette.error.light : Palette.shade.withAlphaComponent(0.85))
             : option.recommended ? Palette.success.dark
             : option.danger ? Palette.errorSoft : Palette.ink.withAlphaComponent(0.92)
-        label.toolTip = option.label
+        label.setHoverTip(option.label)
         addSubview(label)
         paint()
         showsHandCursor()
@@ -836,9 +844,9 @@ extension CanvasViewController {
         updateEdgeGlow()
     }
 
-    func collectAskCards() -> [AskCard] {
+    func collectAskCards(in windows: [CanvasWindowView]? = nil) -> [AskCard] {
         var out: [AskCard] = []
-        for w in canvasWindows where !w.isClosing && !w.isLocked {
+        for w in windows ?? canvasWindows where !w.isClosing && !w.isLocked {
             let mac = w.isMirror ? w.hostBadge : nil
             if let note = w.contentPane as? NotePane {
                 guard !w.pendingPolls.isEmpty else { continue }
@@ -892,6 +900,14 @@ extension CanvasViewController {
                     Log.warn("ask", "poll option \(option.number) not found in \(w.id.prefix(8))")
                 }
             default:
+                // The card was read up to a second before the click and the
+                // digit goes after the card's leave: read the screen again.
+                guard card.stillAsked(in: self.collectAskCards(in: [w])) else {
+                    Log.warn("ask", "\(card.kind) in \(w.id.prefix(8)) changed before the answer went: not sent")
+                    Toast.shared.show(L("The question changed. Look again."), kind: .info, duration: 3)
+                    self.refreshAskDeck()
+                    return
+                }
                 let key = Data(String(option.number).utf8)
                 if let t = w.contentPane as? TerminalPane {
                     t.sendRaw(key)

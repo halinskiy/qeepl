@@ -1123,25 +1123,39 @@ final class TranscriptFollower {
         var prompts = 0
         var upper = size
         var carry: [UInt8] = []
-        var first = true
+        var ended = false
+        var newest = true
         while upper > 0, prompts < wantPrompts, size - upper < maxBack {
             let lower = upper > chunk ? upper - chunk : 0
             do { try h.seek(toOffset: lower) } catch { break }
             guard let read = try? h.read(upToCount: Int(upper - lower)) else { break }
             var bytes = [UInt8](read) + carry
-            if first {
-                // Only whole lines; the one still being written comes with follow().
-                first = false
+            if !ended {
+                // Only whole lines; the one still being written comes with
+                // follow(), from its start, however long it is.
                 if let nl = bytes.lastIndex(of: 0x0A) {
                     tail.offset = lower + UInt64(nl + 1)
                     bytes = Array(bytes[...nl])
+                    ended = true
+                } else if lower > 0 {
+                    carry = []
+                    upper = lower
+                    continue
                 } else {
-                    tail.offset = lower
-                    bytes = []
+                    tail.offset = 0
+                    break
                 }
             }
-            // The first line may start before this chunk: it is finished by the next one.
-            if lower > 0, let nl = bytes.firstIndex(of: 0x0A) {
+            // The first line may start before this chunk: it is finished by
+            // the next one. A line longer than the chunk (a prompt with a
+            // screenshot) goes back whole until its start (26.12: one over
+            // 8 MB was lost).
+            if lower > 0 {
+                guard let nl = bytes.firstIndex(of: 0x0A) else {
+                    carry = bytes
+                    upper = lower
+                    continue
+                }
                 carry = Array(bytes[..<nl])
                 bytes = Array(bytes[(nl + 1)...])
             } else {
@@ -1150,7 +1164,8 @@ final class TranscriptFollower {
             // Pictures decoded on the way go with each chunk.
             let found = autoreleasepool { parse(bytes[...], agy: agy) }
             // The queue is recent: the newest chunk holds what still waits.
-            if upper == size { applyQueue(bytes[...], to: &tail.queued) }
+            if newest { applyQueue(bytes[...], to: &tail.queued) }
+            newest = false
             chunks.append(found)
             prompts += found.filter(\.user).count
             upper = lower
@@ -2180,7 +2195,10 @@ enum SimpleMarkdown {
         }
         for run in parsed.runs {
             let piece = String(parsed[run.range].characters)
-            builder.add(piece, intent: run.presentationIntent, inline: run.inlinePresentationIntent ?? [], link: run.link)
+            // Only web and mail addresses: a link of any other scheme opened files,
+            // apps and Qeepl's own remote copies from words Claude wrote.
+            builder.add(piece, intent: run.presentationIntent, inline: run.inlinePresentationIntent ?? [],
+                        link: OpenLink.markdown(run.link))
         }
         builder.finish()
         out.append(builder.out)
@@ -2772,17 +2790,19 @@ final class SimpleTextView: PickableTextView, CursorProviding {
             let next = i + 1 < ns.length ? (storage.attribute(.paragraphStyle, at: i + 1, effectiveRange: nil) as? NSParagraphStyle)?.paragraphSpacingBefore ?? 0 : 0
             return max(ends, next) >= size * 0.6
         }
+        // UTF-16 units go into the string together: one by one, the two
+        // halves of an emoji each became U+FFFD (26.12).
         let parts = picked.map { r -> String in
-            var out = ""
+            var out: [unichar] = []
             for i in r.location..<NSMaxRange(r) {
                 let c = ns.character(at: i)
-                if c == 0x0A, gap(after: i), !out.hasSuffix("\n"), i + 1 < NSMaxRange(r), ns.character(at: i + 1) != 0x0A {
-                    out += "\n\n"
+                if c == 0x0A, gap(after: i), out.last != 0x0A, i + 1 < NSMaxRange(r), ns.character(at: i + 1) != 0x0A {
+                    out += [0x0A, 0x0A]
                 } else if c != 0xFFFC {
-                    out += String(utf16CodeUnits: [c], count: 1)
+                    out.append(c)
                 }
             }
-            return out
+            return String(utf16CodeUnits: out, count: out.count)
         }
         let out = parts.joined(separator: "\n")
         return out.isEmpty ? nil : out
@@ -2828,7 +2848,7 @@ final class SimpleTextView: PickableTextView, CursorProviding {
 
     /// The folded steps' line under a point: its turn's key and its letters.
     /// The quote at the top of a sent prompt under `p`, if any.
-    func replyQuote(at p: NSPoint) -> (words: String, at: Int)? {
+    func replyQuote(at p: NSPoint) -> (words: String, at: Int, range: NSRange)? {
         guard let lm = layoutManager, let tc = textContainer, let storage = textStorage, storage.length > 0 else { return nil }
         let origin = textContainerOrigin
         let g = lm.glyphIndex(for: NSPoint(x: p.x - origin.x, y: p.y - origin.y), in: tc, fractionOfDistanceThroughGlyph: nil)
@@ -2839,7 +2859,37 @@ final class SimpleTextView: PickableTextView, CursorProviding {
                                             in: NSRange(location: 0, length: storage.length)) as? String else { return nil }
         let glyphs = lm.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
         let r = lm.boundingRect(forGlyphRange: glyphs, in: tc).offsetBy(dx: origin.x, dy: origin.y).insetBy(dx: -4, dy: -3)
-        return r.contains(p) ? (words, range.location) : nil
+        return r.contains(p) ? (words, range.location, range) : nil
+    }
+
+    /// Under the pointer the quote of a sent prompt lights up the way the
+    /// reply bar over the box does: its words take the full ink (24.12: no
+    /// hover, though a click goes to the words replied to).
+    private var hoveredReply: NSRange?
+    private func hoverReply(at p: NSPoint?) {
+        let now = p.flatMap { replyQuote(at: $0)?.range }
+        guard now != hoveredReply, let lm = layoutManager, let storage = textStorage else { return }
+        if let old = hoveredReply, NSMaxRange(old) <= storage.length {
+            lm.removeTemporaryAttribute(.foregroundColor, forCharacterRange: old)
+        }
+        hoveredReply = now
+        if let now, let ink = storage.attribute(.foregroundColor, at: now.location, effectiveRange: nil) as? NSColor {
+            lm.addTemporaryAttributes([.foregroundColor: ink.withAlphaComponent(1)], forCharacterRange: now)
+        }
+    }
+
+    /// The words moved under a still pointer (built anew, scrolled): the lit
+    /// quote is lit again where it now stands, or goes.
+    func wordsMoved() {
+        if let old = hoveredReply, NSMaxRange(old) <= (textStorage?.length ?? 0) {
+            layoutManager?.removeTemporaryAttribute(.foregroundColor, forCharacterRange: old)
+        }
+        hoveredReply = nil
+        guard let window, window.isVisible else { return }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        if visibleRect.contains(p), p.x <= visibleRect.maxX - Self.tickStrip, !isCovered(at: window.mouseLocationOutsideOfEventStream) {
+            hoverReply(at: p)
+        }
     }
 
     /// Where `words` last stand before `limit`, spaces and line breaks
@@ -2929,6 +2979,7 @@ final class SimpleTextView: PickableTextView, CursorProviding {
 
     override func mouseExited(with event: NSEvent) {
         hoverSteps(at: nil)
+        hoverReply(at: nil)
         hoverTag(at: NSPoint(x: -1000, y: -1000))
         super.mouseExited(with: event)
     }
@@ -2980,14 +3031,19 @@ final class SimpleTextView: PickableTextView, CursorProviding {
 
     override func mouseMoved(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
-        if p.x > visibleRect.maxX - Self.tickStrip { return }
+        if p.x > visibleRect.maxX - Self.tickStrip {
+            hoverReply(at: nil)
+            return
+        }
         if isCovered(at: event.locationInWindow), !overTile(p) {
             hoverSteps(at: nil)
+            hoverReply(at: nil)
             return hoverTag(at: NSPoint(x: -1000, y: -1000))
         }
         hoverTag(at: p)
         hoverSteps(at: p)
-        if hoveredTag != nil || hoveredSteps != nil || overTile(p) || link(atPoint: p) != nil { return NSCursor.pointingHand.set() }
+        hoverReply(at: p)
+        if hoveredTag != nil || hoveredSteps != nil || hoveredReply != nil || overTile(p) || link(atPoint: p) != nil { return NSCursor.pointingHand.set() }
         super.mouseMoved(with: event)
     }
 
@@ -2999,8 +3055,9 @@ final class SimpleTextView: PickableTextView, CursorProviding {
 
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
 
-    /// Opens a file a link points at; tests put their own here.
-    static var openFile: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens a file a link points at (a program shows in Finder); tests put
+    /// their own here.
+    static var openFile: (URL) -> Void = { OpenLink.file($0) }
 
     override func clicked(onLink link: Any, at charIndex: Int) {
         if let url = link as? URL, url.isFileURL { return Self.openFile(url) }
@@ -3216,6 +3273,7 @@ final class SimpleConversationView: NSView {
             let selected = text.selectedRange(), old = selected.length > 0 || quoted != nil ? text.string : ""
             var folded = text.foldedWords
             text.textStorage?.setAttributedString(doc)
+            text.wordsMoved()
             // The words replied to stay lit where they went.
             quoted = quoted.flatMap { CopyTarget.moved($0, from: old, to: doc.string) }
             if selected.length > 0 {
@@ -3609,7 +3667,7 @@ final class SimpleClaudeView: NSView {
     /// A turn's steps grow in under their line and fold away again (29.11:
     /// smoothly both ways); the words below follow frame by frame.
     static let foldDuration: CFTimeInterval = 0.26
-    private var foldTimer: Timer?
+    private(set) var foldTimer: Timer?
     private var foldTargets: [String: CGFloat] = [:]
     private var foldTick: CFTimeInterval = 0
 
@@ -3625,8 +3683,13 @@ final class SimpleClaudeView: NSView {
         foldTargets[key] = opening ? 1 : 0
         guard foldTimer == nil else { return }
         foldTick = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.stepFold() }
+        // A view gone with its steps half open left the timer ticking for
+        // good (26.12): it stops with the view.
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else { return timer.invalidate() }
+                self.stepFold()
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         foldTimer = timer
@@ -3708,7 +3771,7 @@ final class SimpleClaudeView: NSView {
     /// The room the bar takes, growing and shrinking with it.
     private var quoteRoom: CGFloat = 0
     private var quoteTarget: CGFloat = 0
-    private var quoteTimer: Timer?
+    private(set) var quoteTimer: Timer?
     static let quoteDuration: CFTimeInterval = 0.22
 
     /// Shows the words replied to over Claude's box, or takes them away; the
@@ -3736,9 +3799,9 @@ final class SimpleClaudeView: NSView {
         }
         guard quoteTimer == nil else { return }
         var last = CACurrentMediaTime()
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self else { return timer.invalidate() }
                 let now = CACurrentMediaTime()
                 let full = max(1, self.replyBar?.height(width: self.bounds.width) ?? 1)
                 let step = CGFloat((now - last) / Self.quoteDuration) * full
@@ -4183,6 +4246,7 @@ final class SimpleViewDriver {
         // Down to the end the box is where it always is.
         if lift == 0 { floating = false }
         place()
+        view.conversation.text.wordsMoved()
         marks.simpleScrolled()
     }
 
@@ -4921,7 +4985,14 @@ final class SimpleViewDriver {
         hintCover.isHidden = true
         spinnerSpan = nil
         spinnerLine.isHidden = true
-        guard !view.isHidden else { return }
+        // Hidden for the camera's picture already: hidden by us now, so the
+        // picture's end leaves them so (26.12: the view came back for a tick).
+        var hiddenForPicture = false
+        if let box = view.enclosingCanvasWindow, !box.motionHid.isEmpty {
+            hiddenForPicture = box.motionHid.contains { $0 === view }
+            for v in [view, codexFooter, codexSpinner, hintCover, spinnerLine] as [NSView] { box.keepHiddenAfterMotion(v) }
+        }
+        guard !view.isHidden || hiddenForPicture else { return }
         view.isHidden = true
         view.enclosingCanvasWindow?.markPictureStale()
         hiddenAt = Date()

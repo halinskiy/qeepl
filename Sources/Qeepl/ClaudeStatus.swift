@@ -14,10 +14,15 @@ struct ClaudeStatus: Equatable, Codable {
     var week: Int?
     var weekResets: Date?
 
-    /// From the wire (`qeeplctl statusline`, the other Mac).
+    /// From the wire (`qeeplctl statusline`, the other Mac). Percents are
+    /// finite and 0…1000, times before 2100; anything else is left out
+    /// (26.12: a context of 1e20 from the other Mac trapped in `Int()`).
     init?(dict: [String: Any]) {
-        func int(_ k: String) -> Int? { (dict[k] as? NSNumber).map { Int($0.doubleValue.rounded()) } }
-        func date(_ k: String) -> Date? { (dict[k] as? NSNumber).map { Date(timeIntervalSince1970: $0.doubleValue) } }
+        func int(_ k: String) -> Int? {
+            guard let v = (dict[k] as? NSNumber)?.doubleValue, v.isFinite, v >= 0, v <= 1000 else { return nil }
+            return Int(v.rounded())
+        }
+        func date(_ k: String) -> Date? { ((dict[k] as? NSNumber)?.doubleValue).flatMap(TaskEstimate.validTime) }
         model = dict["model"] as? String
         context = int("context")
         fiveHour = int("fiveHour")

@@ -1,0 +1,19 @@
+{
+  "" : {
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/KeeperStarter-primary.dia",
+    "emit-module-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/KeeperStarter-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/KeeperStarter-primary-emit-module.dia",
+    "pch" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/KeeperStarter-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/KeeperStarter-primary.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/KeeperStarter/main.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.dia",
+    "index-unit-output-path" : "/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.o",
+    "llvm-bc" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.bc",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main.swiftdeps",
+    "swiftmodule" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/KeeperStarter-p.build/Objects-normal/arm64/main~partial.swiftmodule"
+  }
+}

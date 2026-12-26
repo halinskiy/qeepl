@@ -920,9 +920,10 @@ final class InputSelection {
         }
     }
 
-    /// The words ⌘A or Shift selected in the box.
+    /// The words ⌘A or Shift selected in the box. Rows Claude wrapped are
+    /// one line, as typed (26.12: ⌘A copied each wrap as a line break).
     private var pickedWords: String {
-        if let box { return box.map(\.text).joined(separator: "\n") }
+        if let box { return Self.joinRows(box.map(\.text), width: terminal.terminalDimensions.cols - 4) }
         guard let a = anchor else { return "" }
         let lo = min(a.offset, a.offset + span), hi = max(a.offset, a.offset + span)
         return lo < hi ? String(a.layout.text[lo..<hi]) : ""

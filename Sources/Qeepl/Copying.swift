@@ -178,14 +178,18 @@ enum LinkCard {
                     }]
         }
         guard url.isFileURL else {
-            return [CardItem(title: L("Copy Link"), symbol: "link") { CopyTarget.copyLink(url) },
-                    CardItem(title: L("Open Link"), symbol: "arrow.up.forward.square") { open(url) }]
+            let copy = CardItem(title: L("Copy Link"), symbol: "link") { CopyTarget.copyLink(url) }
+            // Web pages and mail only (26.12): `smb://`, `vnc://` and the like
+            // in a note's words open nothing.
+            guard OpenLink.markdown(url) != nil else { return [copy] }
+            return [copy, CardItem(title: L("Open Link"), symbol: "arrow.up.forward.square") { open(url) }]
         }
         let copy = CardItem(title: L("Copy Path"), symbol: "doc.on.doc") { CopyTarget.copyLink(url) }
         guard FileManager.default.fileExists(atPath: url.path) else { return [copy] }
+        // A program shows in Finder instead of running (26.12).
         return [copy,
-                CardItem(title: L("Open"), symbol: "arrow.up.forward.square") { open(url) },
-                CardItem(title: L("Show in Finder"), symbol: "folder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }]
+                CardItem(title: L("Open"), symbol: "arrow.up.forward.square") { OpenLink.file(url) },
+                CardItem(title: L("Show in Finder"), symbol: "folder") { OpenLink.revealFile(url) }]
     }
 
     static var open: (URL) -> Void = { NSWorkspace.shared.open($0) }

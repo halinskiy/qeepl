@@ -166,12 +166,9 @@ final class RemoteTalk {
         }
         guard let writer else { return }
 
-        var options = target.connection.dropFirst().filter { $0 != "-t" && $0 != "-tt" }
-        options.insert(contentsOf: ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
-                                    "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"], at: 0)
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        p.arguments = [ssh] + options + [Self.remoteCommand(target)]
+        p.arguments = [ssh] + Self.options(target.connection) + [Self.remoteCommand(target)]
         let into = Pipe()
         // A server gone while something is being written is an error here,
         // not a signal that ends Qeepl.
@@ -218,6 +215,16 @@ final class RemoteTalk {
             retryAt = Date().addingTimeInterval(Self.retryDelays.last ?? 300)
             Log.info("simple", "\(label) no ssh for Claude's file: \(error.localizedDescription)")
         }
+    }
+
+    /// The follower's ssh options and destination: the terminal's own, less
+    /// its tty and any port forwarding (26.12: its -L/-R bound the same ports
+    /// again, -W made it a pipe to another host; ClearAllForwardings also
+    /// drops the forwards of ~/.ssh/config, as scp does).
+    static func options(_ connection: [String]) -> [String] {
+        ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+         "-o", "ServerAliveCountMax=3", "-o", "ClearAllForwardings=yes"]
+            + SSHSession.withoutForwarding(Array(connection.dropFirst())).filter { $0 != "-t" && $0 != "-tt" }
     }
 
     private func ended(_ ended: Process, saying: String) {

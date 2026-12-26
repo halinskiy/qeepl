@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 
 /// A file a window of another machine names, opened on this Mac (17.12).
 ///
@@ -142,17 +143,8 @@ final class RemoteFiles {
         guard connection.count >= 2, URL(fileURLWithPath: connection[0]).lastPathComponent == "ssh" else { return nil }
         // The terminal's own options, less its tty and its forwarded ports:
         // a second -L on the same port only warns, but there is no need.
-        var args: [String] = []
-        var rest = Array(connection.dropFirst().dropLast())
-        while !rest.isEmpty {
-            let arg = rest.removeFirst()
-            if ["-t", "-tt"].contains(arg) { continue }
-            if ["-L", "-R", "-D"].contains(arg) { if !rest.isEmpty { rest.removeFirst() }; continue }
-            if arg.count > 2, ["-L", "-R", "-D"].contains(String(arg.prefix(2))) { continue }
-            args.append(arg)
-        }
-        let host = connection[connection.count - 1]
-        return ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"] + args + [host, command]
+        let args = SSHSession.withoutForwarding(Array(connection.dropFirst())).filter { !["-t", "-tt"].contains($0) }
+        return ["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ClearAllForwardings=yes"] + args + [command]
     }
 
     /// The path for the server's shell: "~/" stays outside the quotes, so
@@ -197,41 +189,84 @@ final class RemoteFiles {
             DispatchQueue.main.async { done(Failure(L("Not an ssh terminal"))) }
             return {}
         }
+        return copy(running: URL(fileURLWithPath: "/usr/bin/ssh"), args, to: to, done: done)
+    }
+
+    /// What a program prints goes to `to`; its last line on stderr is the
+    /// failure. stderr is read while it runs (26.12: read only after the
+    /// exit, an ssh with `-v` filled the pipe and the copy hung for good).
+    static func copy(running program: URL, _ args: [String], to: URL,
+                     done: @escaping (Failure?) -> Void) -> () -> Void {
         // Set and read on the main thread only.
         final class Stop { var stopped = false }
         let stop = Stop()
+        /// The tail of stderr, filled off the main thread.
+        final class Said {
+            private let lock = NSLock()
+            private var data = Data()
+            let ended = DispatchSemaphore(value: 0)
+            func add(_ more: Data) {
+                lock.lock(); defer { lock.unlock() }
+                data.append(more)
+                if data.count > 65_536 { data = Data(data.suffix(16_384)) }
+            }
+            var text: String {
+                lock.lock(); defer { lock.unlock() }
+                return String(decoding: data, as: UTF8.self)
+            }
+        }
         let part = to.deletingLastPathComponent().appendingPathComponent("." + to.lastPathComponent + ".part")
         do {
             try FileManager.default.createDirectory(at: to.deletingLastPathComponent(), withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: part.path, contents: nil)
             let out = try FileHandle(forWritingTo: part)
             let errors = Pipe()
+            let said = Said()
+            errors.fileHandleForReading.readabilityHandler = { handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    said.ended.signal()
+                } else {
+                    said.add(data)
+                }
+            }
             let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            p.executableURL = program
             p.arguments = args
             p.standardInput = FileHandle.nullDevice
             p.standardOutput = out
             p.standardError = errors
             p.terminationHandler = { proc in
                 try? out.close()
-                let said = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                // The rest of stderr; a child that keeps it open (a ControlPersist
+                // master) is not waited for long.
+                if said.ended.wait(timeout: .now() + 2) == .timedOut {
+                    errors.fileHandleForReading.readabilityHandler = nil
+                }
+                let text = said.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 var failure: Failure?
                 if proc.terminationStatus == 0 && proc.terminationReason == .exit {
                     do {
                         try? FileManager.default.removeItem(at: to)
                         try FileManager.default.moveItem(at: part, to: to)
+                        Self.quarantine(to)
                     } catch {
                         failure = Failure(error.localizedDescription)
                     }
                 } else {
                     try? FileManager.default.removeItem(at: part)
-                    let line = said.split(separator: "\n").last.map(String.init) ?? ""
+                    let line = text.split(separator: "\n").last.map(String.init) ?? ""
                     failure = Failure(line.isEmpty ? L("ssh ended with code %d", Int(proc.terminationStatus)) : line)
                 }
                 DispatchQueue.main.async { done(stop.stopped ? .stopped : failure) }
             }
-            try p.run()
+            do {
+                try p.run()
+            } catch {
+                errors.fileHandleForReading.readabilityHandler = nil
+                throw error
+            }
             return { [weak p] in
                 guard !stop.stopped else { return }
                 stop.stopped = true
@@ -377,9 +412,38 @@ final class RemoteFiles {
 
     private static func finish(_ file: URL, _ after: After) {
         switch after {
-        case .open: openFile(file)
+        case .open: runsCode(file) ? revealFile(file) : openFile(file)
         case .reveal: revealFile(file)
         case .keep: break
+        }
+    }
+
+    /// Programs, scripts, installers and files that open something else
+    /// (a Terminal profile, a location file): a click shows them in Finder
+    /// instead of running them (26.12). Plain folders still open.
+    static func runsCode(_ file: URL) -> Bool {
+        let ext = file.pathExtension.lowercased()
+        if programExtensions.contains(ext) { return true }
+        if let type = UTType(filenameExtension: ext),
+           [UTType.executable, .script, .application, .diskImage].contains(where: type.conforms(to:)) { return true }
+        let values = try? file.resourceValues(forKeys: [.isDirectoryKey, .isPackageKey, .isExecutableKey])
+        if values?.isDirectory == true { return values?.isPackage == true }
+        return values?.isExecutable == true
+    }
+
+    static var programExtensions: Set<String> { OpenLink.runs }
+
+    /// A copy from another machine is marked as downloaded when it lands,
+    /// as a browser would: Gatekeeper asks before anything in it runs (26.12).
+    static func quarantine(_ file: URL) {
+        var url = file
+        var values = URLResourceValues()
+        values.quarantineProperties = [kLSQuarantineAgentNameKey as String: "Qeepl",
+                                       kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String]
+        do {
+            try url.setResourceValues(values)
+        } catch {
+            Log.warn("files", "could not mark \(file.lastPathComponent) as downloaded: \(error.localizedDescription)")
         }
     }
 
@@ -540,6 +604,7 @@ final class RemoteFiles {
             do {
                 try? FileManager.default.removeItem(at: r.to)
                 try FileManager.default.moveItem(at: r.part, to: r.to)
+                Self.quarantine(r.to)
             } catch {
                 failure = Failure(error.localizedDescription)
             }
@@ -568,6 +633,9 @@ final class RemoteFiles {
         guard let rid = obj["rid"] as? String, let path = obj["path"] as? String, Self.isFullPath(path) else {
             return reply(["error": L("Not a full path")])
         }
+        // The read's id names a folder here: only a UUID (26.12: "../../Documents"
+        // made a failed copy delete that folder).
+        guard UUID(uuidString: rid) != nil else { return reply(["error": L("Not a valid request")]) }
         let offset = (obj["offset"] as? NSNumber)?.int64Value ?? 0
         dropStaleServed()
         if let copy = served[rid] {
@@ -579,13 +647,12 @@ final class RemoteFiles {
         if let pane = window?.contentPane as? TerminalPane, let connection = pane.sshConnection() {
             // A later part without its copy: the same path here is another file.
             guard offset == 0 else { return reply(["error": L("The copy from the server is gone: click again")]) }
-            let file = Self.servedRoot.appendingPathComponent(rid, isDirectory: true)
-                .appendingPathComponent((path as NSString).lastPathComponent)
+            guard let file = Self.servedFile(rid: rid, path: path) else { return reply(["error": L("Not a file name")]) }
             servingStops[rid] = Self.copyOverSSH(connection: connection, path: path, to: file) { [weak self] failure in
                 guard let self else { return }
                 self.servingStops[rid] = nil
                 if let failure {
-                    try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+                    Self.removeServed(file)
                     return reply(["error": failure.message])
                 }
                 self.served[rid] = (file, Date())
@@ -628,7 +695,34 @@ final class RemoteFiles {
 
     private func forgetServed(_ rid: String) {
         guard let copy = served.removeValue(forKey: rid) else { return }
-        try? FileManager.default.removeItem(at: copy.file.deletingLastPathComponent())
+        Self.removeServed(copy.file)
+    }
+
+    /// Where the copy from a server for read `rid` goes: `<root>/<rid>/<name>`;
+    /// nil unless `rid` is a UUID, the name a plain file name and the path
+    /// stays under `root`.
+    static func servedFile(rid: String, path: String, root: URL = servedRoot) -> URL? {
+        let name = (path as NSString).lastPathComponent
+        guard UUID(uuidString: rid) != nil, RemoteFileTransfer.validName(name) else { return nil }
+        let file = root.appendingPathComponent(rid, isDirectory: true).appendingPathComponent(name)
+        guard isInside(file.deletingLastPathComponent(), root) else { return nil }
+        return file
+    }
+
+    /// The folder of a copy from a server goes, never anything outside `root`.
+    static func removeServed(_ file: URL, root: URL = servedRoot) {
+        let folder = file.deletingLastPathComponent()
+        guard isInside(folder, root) else {
+            Log.warn("files", "kept \(folder.lastPathComponent): not a copy of a read")
+            return
+        }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    /// `url` is strictly below `root`, `..` and `.` taken out first.
+    static func isInside(_ url: URL, _ root: URL) -> Bool {
+        let base = root.standardizedFileURL.path
+        return url.standardizedFileURL.path.hasPrefix(base.hasSuffix("/") ? base : base + "/")
     }
 
     private func dropStaleServed() {

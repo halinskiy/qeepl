@@ -138,7 +138,7 @@ extension LinkLayerView {
             layer.add(a, forKey: "hold")
         }
         for link in held {
-            guard let knob = knobLayer(of: link), let seam = knob.superlayer else { continue }
+            guard let knob = knobLayer(of: link), let seam = seamGroup(of: link) else { continue }
             for part in seam.sublayers ?? [] {
                 switch part.name {
                 case "fill":

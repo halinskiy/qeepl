@@ -1,0 +1,121 @@
+{
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/NotificationMotion.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/NotificationMotion.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/NotificationMotion.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/NotificationMotion.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/NotificationMotion.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/NotificationMotion.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/Onboarding.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Onboarding.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Onboarding.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Onboarding.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Onboarding.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Onboarding.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/OnlyOne.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OnlyOne.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OnlyOne.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OnlyOne.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OnlyOne.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OnlyOne.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/OpenLink.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OpenLink.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OpenLink.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OpenLink.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OpenLink.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OpenLink.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/OutputRing.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OutputRing.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OutputRing.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OutputRing.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OutputRing.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/OutputRing.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/Palette.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Palette.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Palette.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Palette.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Palette.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Palette.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PanSmoother.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanSmoother.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanSmoother.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanSmoother.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanSmoother.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanSmoother.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PanelHeader.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanelHeader.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanelHeader.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanelHeader.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanelHeader.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PanelHeader.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PersonRelay.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PersonRelay.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PersonRelay.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PersonRelay.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PersonRelay.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PersonRelay.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PromptMarks.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PromptMarks.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PromptMarks.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PromptMarks.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PromptMarks.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PromptMarks.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PtyKeeper.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyKeeper.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyKeeper.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyKeeper.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyKeeper.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyKeeper.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/PtyProcess.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyProcess.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyProcess.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyProcess.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyProcess.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/PtyProcess.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/QeeplSettings.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSettings.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSettings.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSettings.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSettings.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSettings.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/QeeplSkill.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSkill.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSkill.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSkill.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSkill.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/QeeplSkill.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/Redact.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Redact.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Redact.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Redact.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Redact.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/Redact.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/RelaunchGuard.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RelaunchGuard.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RelaunchGuard.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RelaunchGuard.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RelaunchGuard.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RelaunchGuard.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/Qeepl/RemoteBridge.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RemoteBridge.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RemoteBridge.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RemoteBridge.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RemoteBridge.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/Qeepl-p.build/Objects-normal/arm64/RemoteBridge.swiftdeps"
+  }
+}

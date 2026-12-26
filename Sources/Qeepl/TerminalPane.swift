@@ -406,20 +406,22 @@ final class PaneTerminalView: TerminalView, CursorProviding {
         heldView.needsDisplay = true
         // SwiftTerm lets its highlight go at the next redraw of those cells:
         // the held one shows from then on.
+        // Once it has, the timer's work is done: it ticked ten times a second
+        // for as long as the selection stayed, and on after the window went (26.12).
         heldTimer?.invalidate()
-        var shownByTerminal = true
-        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] _ in
+        let t = Timer(timeInterval: 0.1, repeats: true) { [weak self] timer in
             MainActor.assumeIsolated {
-                guard let self, self.heldSelection != nil else { return }
-                let now = self.selectionActive
-                if now != shownByTerminal { shownByTerminal = now; self.heldView.needsDisplay = true }
+                guard let self, self.heldSelection != nil, self.window != nil else { return timer.invalidate() }
+                guard !self.selectionActive else { return }
+                self.heldView.needsDisplay = true
+                timer.invalidate()
             }
         }
         RunLoop.main.add(t, forMode: .common)
         heldTimer = t
     }
 
-    private var heldTimer: Timer?
+    private(set) var heldTimer: Timer?
 
     func dropHeldSelection() {
         heldSelection = nil
@@ -912,7 +914,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         return net == nil
     }
 
-    private var process: PtyProcess!
+    private(set) var process: PtyProcess!
     private var lastWinSize = winsize()
 
     /// Recent raw output, replayed to a freshly attached remote mirror so it
@@ -1521,13 +1523,21 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
     /// the stop was clean. False when the shell ends with Qeepl.
     func detachForRestart() -> Bool {
         guard PtyKeeper.shared.enabled, !isFrozen, process.running, windowID != nil else { return false }
-        process.detach()
-        drainTap()
+        stopReading()
         let tail = Data((modeTail() + Self.detachMark).utf8)
         ring.append(tail)
         totalOutput += UInt64(tail.count)
         scrollbackDirty = true
         return true
+    }
+
+    /// The pty is read no more; the shell goes on. A read waiting for main
+    /// to drain must not wait for main now: main waits for that read.
+    func stopReading() {
+        tap.released = true
+        process.detach()
+        tap.released = false
+        drainTap()
     }
 
     /// An OSC no terminal knows: the history ends where a clean quit stopped reading.
@@ -2569,11 +2579,11 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         return child.comm
     }
 
-    private static func processArgv(pid: pid_t) -> [String]? {
+    nonisolated static func processArgv(pid: pid_t) -> [String]? {
         processLaunchInfo(pid: pid)?.argv
     }
 
-    private static func processLaunchInfo(pid: pid_t) -> (argv: [String], claudeConfigDirectory: String?, execPath: String)? {
+    nonisolated private static func processLaunchInfo(pid: pid_t) -> (argv: [String], claudeConfigDirectory: String?, execPath: String)? {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 4 else { return nil }
@@ -2732,7 +2742,7 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
 
     /// Output parsed since the last main-thread drain (ring, remote tap,
     /// attention counters): filled on the parse thread, drained on main.
-    private let tap = OutputTap()
+    let tap = OutputTap()
 
     nonisolated func dataReceived(slice: ArraySlice<UInt8>) {
         if tap.muted { return }
@@ -2749,10 +2759,17 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
             // main (a live terminal taken back from the keeper hands over its
             // buffer here at launch): drain right here. main.sync from main
             // traps, and Qeepl died at launch with a megabyte waiting (29.11).
+            // Not main.sync from here either: on quit main waits for this
+            // queue (`PtyProcess.detach`), and both waited forever (26.12).
             if Thread.isMainThread {
                 MainActor.assumeIsolated { drainTap() }
             } else {
-                DispatchQueue.main.sync { [weak self] in self?.drainTap() }
+                let tap = tap
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { _ = tap.take(); return }
+                    self.drainTap()
+                }
+                tap.waitForDrain()
             }
         }
     }
@@ -2915,17 +2932,23 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
               text.hasPrefix("QeeplAgent="),
               let data = Data(base64Encoded: String(text.dropFirst("QeeplAgent=".count))),
               let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-        if let pid = shellPid.flatMap({ Self.program(of: $0) }), Self.processName(of: pid) == "ssh" {
-            if event["hook_event_name"] as? String == "SessionEnd" {
-                remoteAgentSession = nil
-                remoteAgentPID = nil
-            } else if let agent = SSHAgentSession(event: event) {
-                remoteAgentSession = agent
-                remoteAgentPID = pid.pid
-            }
+        // Only while ssh runs here: any output can carry the sequence, and a
+        // `cat` of a file raised spinners and chips (26.12). Hooks here
+        // report through qeeplctl, never this way.
+        guard let pid = shellPid.flatMap({ Self.program(of: $0) }),
+              Self.takesAgentReports(from: Self.processName(of: pid)) else { return }
+        if event["hook_event_name"] as? String == "SessionEnd" {
+            remoteAgentSession = nil
+            remoteAgentPID = nil
+        } else if let agent = SSHAgentSession(event: event) {
+            remoteAgentSession = agent
+            remoteAgentPID = pid.pid
         }
         onAgentEvent?(event)
     }
+
+    /// A program whose output may report a server's agent (OSC `QeeplAgent`).
+    nonisolated static func takesAgentReports(from program: String) -> Bool { program == "ssh" }
 
     /// Claude Code and Codex report their state in the output (OSC 7501,
     /// 0.4.204): SwiftTerm answers their query and keeps the
@@ -2946,11 +2969,9 @@ final class TerminalPane: NSView, TerminalViewDelegate, PtyProcessDelegate {
         }
     }
 
+    /// A program's link (OSC 8): one to a program shows in Finder.
     func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {
-        if let url = URL(string: link), let scheme = url.scheme,
-           ["http", "https", "file"].contains(scheme.lowercased()) {
-            NSWorkspace.shared.open(url)
-        }
+        OpenLink.printed(link)
     }
 
     func clipboardCopy(source: TerminalView, content: Data) {

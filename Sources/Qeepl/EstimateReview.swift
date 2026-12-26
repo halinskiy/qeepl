@@ -38,11 +38,16 @@ struct EstimateRecord: Codable, Equatable {
         (self.from, self.to, self.took, self.outcome, self.verdict, self.lesson) = (from, to, took, outcome, verdict, lesson)
     }
 
+    /// The numbers are checked as a task's estimate is (26.12: a record with
+    /// 1e19 minutes was kept on disk and trapped in `Int()` before every prompt).
     init?(wire d: [String: Any]) {
-        guard let id = d["id"] as? String, let at = d["at"] as? Double, let project = d["project"] as? String,
+        guard let id = d["id"] as? String, let at = (d["at"] as? Double).flatMap(TaskEstimate.validTime),
+              let project = d["project"] as? String,
               let task = d["task"] as? String, let from = d["from"] as? Double, let to = d["to"] as? Double,
-              let took = d["took"] as? Double, let verdict = (d["verdict"] as? String).flatMap(EstimateVerdict.init) else { return nil }
-        self.init(id: id, at: Date(timeIntervalSince1970: at), project: project, agent: (d["agent"] as? String) ?? "",
+              TaskEstimate.validMinutes(from, to),
+              let took = d["took"] as? Double, took.isFinite, took >= 0, took <= TaskEstimate.maxSeconds,
+              let verdict = (d["verdict"] as? String).flatMap(EstimateVerdict.init) else { return nil }
+        self.init(id: id, at: at, project: project, agent: (d["agent"] as? String) ?? "",
                   task: task, from: from, to: to, took: took, outcome: (d["outcome"] as? String) ?? "done",
                   verdict: verdict, lesson: d["lesson"] as? String)
     }
@@ -120,6 +125,41 @@ final class EstimateHistory {
         save()
         return all[i]
     }
+
+    /// Where a lesson goes. 24.12: an agent closed a task by its number, the
+    /// task went into Done with that very write, and the lesson it sent by
+    /// the same number landed on the next task (and stayed there).
+    enum LessonTarget: Equatable {
+        /// The task the agent named.
+        case asked
+        /// The task whose estimate missed, by its text.
+        case other(String)
+        /// No estimate to look back at.
+        case none
+    }
+
+    /// The task named (`key`) keeps the lesson when its latest close missed
+    /// and has none yet, or when this call closes it; otherwise the miss this
+    /// writer still owes a lesson takes it. A task with no record at all
+    /// gives it to the project's latest miss without one (closed this hour).
+    func lessonTarget(project: String, task key: String?, writer: String, closing: Bool, now: Date = Date()) -> LessonTarget {
+        load()
+        if closing, key != nil { return .asked }
+        let latest = key.flatMap { k in all.last { $0.project == project && $0.task == k } }
+        if let latest, latest.verdict != .within, latest.lesson == nil { return .asked }
+        let mine = owed[writer] ?? [:]
+        if let p = all.last(where: { $0.project == project && $0.lesson == nil && mine[$0.id] != nil }), p.task != key {
+            return .other(p.task)
+        }
+        if latest != nil { return .asked }
+        if let p = all.last(where: { $0.project == project && $0.verdict != .within && $0.lesson == nil
+            && now.timeIntervalSince($0.at) < Self.lessonWindow }), p.task != key {
+            return .other(p.task)
+        }
+        return .none
+    }
+
+    static let lessonWindow: TimeInterval = 3600
 
     /// The other Mac's records: new ones join, a lesson written there lands
     /// on the record here.
@@ -224,10 +264,19 @@ extension CanvasViewController {
     /// a `lesson` lands on the record; a task started with an estimate gets
     /// how the project's estimates landed (`calibration`).
     func reviewEstimate(_ request: [String: Any], note w: CanvasWindowView, pane: NotePane, original: NoteText.Task?,
-                        key: String?, lesson: String?, writer: String, reply: inout [String: Any]) {
-        guard let key else { return }
+                        key: String?, lesson: String?, lessonKey: String?, writer: String, reply: inout [String: Any]) {
         let project = EstimateHistory.project(ofTitle: w.title)
         let history = EstimateHistory.shared
+        defer {
+            if let lesson, !lesson.isEmpty, let lessonKey, let r = history.addLesson(lesson, project: project, task: lessonKey) {
+                noteSync.sendEstimateRecords([r])
+                reply["lesson"] = "saved: Qeepl gives it back to you before your next estimates for \"\(project)\""
+                if lessonKey != key {
+                    reply["lesson"] = "saved under \"\(lessonKey)\", the task whose estimate missed (task numbers shift when a done task goes into Done: name a task by its text). Qeepl gives it back to you before your next estimates for \"\(project)\""
+                }
+            }
+        }
+        guard let key else { return }
         let closing = request["failed"] as? Bool == true ? "failed"
             : request["partial"] as? Bool == true ? "partial"
             : request["done"] as? Bool == true ? "done" : nil
@@ -241,13 +290,7 @@ extension CanvasViewController {
                 reply["estimateReview"] = EstimateHistory.reviewRequest(r, note: w.id)
             }
             noteSync.sendEstimateRecords([r])
-            Log.info("note", "estimate \(r.verdict.rawValue) for \(project): \(Int(r.from))-\(Int(r.to)) min, took \(Int(r.took / 60)) min")
-        }
-        if let lesson, !lesson.isEmpty {
-            if let r = history.addLesson(lesson, project: project, task: key) {
-                noteSync.sendEstimateRecords([r])
-                reply["lesson"] = "saved: Qeepl gives it back to you before your next estimates for \"\(project)\""
-            }
+            Log.info("note", "estimate \(r.verdict.rawValue) for \(project): \(TaskEstimate.whole(r.from))-\(TaskEstimate.whole(r.to)) min, took \(TaskEstimate.whole(r.took / 60)) min")
         }
         if request["working"] as? Bool == true, request["estimate"] != nil, let calibration = history.calibration(project: project) {
             reply["calibration"] = calibration + " If this estimate ignores them, give it again (estimate)."

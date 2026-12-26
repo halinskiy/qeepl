@@ -269,8 +269,14 @@ final class LinkLayerView: NSView, CursorProviding {
 
     /// The knob drawn for a dock, whichever way round the pair is named.
     func knobLayer(of link: TerminalLink) -> CALayer? {
-        let group = ["s|", "r|"].lazy.compactMap { k in self.drawn[k + link.a + "|" + link.b] ?? self.drawn[k + link.b + "|" + link.a] }.first
-        return group.flatMap(Self.knob(of:))
+        seamGroup(of: link).flatMap(Self.knob(of:))
+    }
+
+    /// The layer group of a link's seam or rail. Its knob is not inside it
+    /// since 0.4.486 (all knobs sit in one layer above), so reach the band
+    /// and rails through this, not through the knob's superlayer.
+    func seamGroup(of link: TerminalLink) -> CALayer? {
+        ["s|", "r|"].lazy.compactMap { k in self.drawn[k + link.a + "|" + link.b] ?? self.drawn[k + link.b + "|" + link.a] }.first
     }
 
     // MARK: Drawing
@@ -1396,7 +1402,7 @@ extension CanvasViewController {
     }
 
     /// A mirror came (back): docks that waited for it are made again when the
-    /// two still touch; when they do not, the pair is over.
+    /// two still touch (in Nodes always); when they do not, the pair is over.
     func scheduleDormantLinkCheck() {
         guard !dormantLinks.isEmpty, !dormantCheckScheduled else { return }
         dormantCheckScheduled = true
@@ -1414,7 +1420,10 @@ extension CanvasViewController {
         dormantLinks.removeAll { d in
             if Date().timeIntervalSince(d.since) > Self.dormantLinkLifetime { return true }
             guard ids.contains(d.link.a), ids.contains(d.link.b) else { return false }
-            if seam(of: d.link) != nil, !links.contains(d.link) {
+            // Default: only while the two still touch. Nodes: a link holds
+            // wherever its windows stand (25.12: at a restart every pair with
+            // the other Mac's windows went, apart by the node gap as always).
+            if DockMode.isNodes || seam(of: d.link) != nil, !links.contains(d.link) {
                 links.append(d.link)
                 woke = true
                 Log.info("link", "\(d.link.a.prefix(8)) <-> \(d.link.b.prefix(8)) docked again: the other Mac's window is back")
@@ -1572,15 +1581,29 @@ extension CanvasViewController {
         return (w.agentState.rawValue, pane.claudeTurns, isLocalClaude(w), screen)
     }
 
-    /// Pastes a prompt from the other Mac into a terminal here and submits it.
-    func pasteFromPartner(into id: String, text: String, from: String) {
+    /// Pastes a prompt from the other Mac into a terminal here and submits
+    /// it: only a terminal docked to a mirror of that Mac (26.12: any
+    /// unlocked terminal took it). False when nothing was pasted.
+    @discardableResult
+    func pasteFromPartner(into id: String, text: String, from: String) -> Bool {
+        guard isDockedToOtherMac(id) else {
+            Log.warn("link", "say from the other Mac refused: \(id.prefix(8)) is not docked to it")
+            return false
+        }
         guard let w = canvasWindows.first(where: { $0.id == id }), let pane = w.contentPane as? TerminalPane,
-              !pane.isFrozen, !w.isLocked else { return }
+              !pane.isFrozen, !w.isLocked else { return false }
         pane.sendRaw(Data("\u{1b}[200~[from \(from)]\n\(text)\u{1b}[201~".utf8))
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak pane] in pane?.sendRaw(Data("\r".utf8)) }
         Errands.shared.answeredBy(from, to: id)
         Errands.shared.asked(id, by: from)
         Log.info("link", "say from \(from) -> \(id.prefix(8)) \(text.count) chars")
+        return true
+    }
+
+    /// A terminal here docked to a terminal of the other Mac (its mirror).
+    func isDockedToOtherMac(_ id: String) -> Bool {
+        canvasWindows.contains { $0.id == id && $0.kind == .terminal }
+            && partners(of: id).contains { $0.kind == .remote }
     }
 
     /// The partner's state and recent conversation (`qeeplctl partner read`).
@@ -1785,7 +1808,22 @@ enum ClaudeTranscript {
         }
     }
 
-    private static var messageCache: [String: (size: UInt64, modified: Date, result: [Message])] = [:]
+    /// What was read of a file: its messages with the offset of their line,
+    /// and where its last whole line ends. While Claude writes, the file
+    /// grows every second and the prompt rail asked twice a second: 3 MB
+    /// read and parsed each time (26.12). Now only what was added is.
+    private struct Parsed {
+        var size: UInt64
+        var modified: Date
+        var file: Int
+        var lines: [(offset: UInt64, message: Message)] = []
+        var end: UInt64 = 0
+        var result: [Message] = []
+    }
+    private static var messageCache: [String: Parsed] = [:]
+    static let messageWindow: UInt64 = 3_000_000
+    /// Bytes the last `messages(path:)` read, for tests.
+    private(set) static var lastRead = 0
 
     /// The person's prompts and Claude's answers in the last 3 MB of the
     /// file, oldest first; tool calls, tool results and meta lines left out.
@@ -1793,16 +1831,53 @@ enum ClaudeTranscript {
         let attrs = try? FileManager.default.attributesOfItem(atPath: path)
         guard let size = (attrs?[.size] as? NSNumber)?.uint64Value,
               let modified = attrs?[.modificationDate] as? Date else { return [] }
-        if let hit = messageCache[path], hit.size == size, hit.modified == modified { return hit.result }
+        let file = (attrs?[.systemFileNumber] as? NSNumber)?.intValue ?? 0
+        lastRead = 0
+        var state = messageCache[path]
+        if let hit = state, hit.size == size, hit.modified == modified, hit.file == file { return hit.result }
         guard let h = FileHandle(forReadingAtPath: path) else { return [] }
         defer { try? h.close() }
-        let window: UInt64 = 3_000_000
-        try? h.seek(toOffset: size > window ? size - window : 0)
-        guard let data = try? h.readToEnd() else { return [] }
-        let out = String(decoding: data, as: UTF8.self).split(separator: "\n").compactMap { message(line: $0) }
-        if messageCache.count >= 16 { messageCache.removeAll() }
-        messageCache[path] = (size, modified, out)
-        return out
+        let start = size > messageWindow ? size - messageWindow : 0
+        // Only a file that grew goes on from where it was; one rewritten or
+        // shorter is read again.
+        if let old = state, old.file != file || old.size > size || old.end > size || old.end < start {
+            state = nil
+        }
+        var parsed = state ?? Parsed(size: size, modified: modified, file: file, end: start)
+        try? h.seek(toOffset: parsed.end)
+        let data: Data
+        if parsed.end == size {
+            // Touched, nothing added: what was read stands. A read of 0 bytes
+            // gives nil, and the prompt marks lost their times (26.12 re-review).
+            data = Data()
+        } else {
+            guard let read = try? h.read(upToCount: Int(size - parsed.end)) else { return [] }
+            data = read
+        }
+        lastRead = data.count
+        var lineStart = 0
+        var tail: Message?
+        let bytes = [UInt8](data)
+        while lineStart < bytes.count {
+            let newline = bytes[lineStart...].firstIndex(of: 0x0a)
+            let line = String(decoding: bytes[lineStart..<(newline ?? bytes.count)], as: UTF8.self)
+            let m = message(line: line)
+            guard let newline else { tail = m; break } // a line still being written
+            if let m { parsed.lines.append((parsed.end + UInt64(lineStart), m)) }
+            lineStart = newline + 1
+        }
+        parsed.end += UInt64(lineStart)
+        if let first = parsed.lines.firstIndex(where: { $0.offset >= start }), first > 0 {
+            parsed.lines.removeFirst(first)
+        } else if parsed.lines.last.map({ $0.offset < start }) == true {
+            parsed.lines.removeAll()
+        }
+        parsed.size = size
+        parsed.modified = modified
+        parsed.result = parsed.lines.map(\.message) + (tail.map { [$0] } ?? [])
+        if messageCache[path] == nil, messageCache.count >= 16 { messageCache.removeAll() }
+        messageCache[path] = parsed
+        return parsed.result
     }
 
     /// One line of the file as a prompt or an answer; nil for tool calls,

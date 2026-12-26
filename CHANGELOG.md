@@ -2,6 +2,102 @@
 
 What's New in English. Each item starts with a short sentence about what changed for the person; earlier releases are in the Russian changelog only.
 
+## 0.4.526
+
+- Pairing two Macs: both show the 6-digit code large and on its own, and the Mac that connects asks in a window with Cancel as the default instead of a toast.
+- A Mac whose key is turned down no longer starts pairing by itself: it says so and offers Pair Again, and the old key stays until the new pairing is done. When a Mac is already allowed, the question says which one a new pairing replaces.
+- After three refused or abandoned pairings in ten minutes, Qeepl asks about no new Mac for ten minutes. Devices holding connections open can no longer keep your own Mac out.
+- If the port for the other Mac is briefly taken, Qeepl tries it again before using another one, and pairing no longer hangs when it cannot listen. "Older Qeepl" shows only for a real older Qeepl, not a slow Mac.
+- A broken window frame or gap from the other Mac no longer ends Qeepl, also at launch.
+- Opening a terminal no longer waits behind a slow terminal keeper, and an agent's Stop or Notification is not lost while Qeepl is busy.
+- A Keychain that was locked or refused no longer turns note sharing off until restart. New Profile keeps the left profile's docks with the other Mac's windows. Prompt marks keep their times when a transcript is only touched.
+- A toast's button under the pointer darkens in the toast's own colour instead of melting into it.
+- Note tabs show their name under the pointer only when it is cut.
+- Edits a guest makes through a share link leave a "(web)" line under the task, and agents see them as the guest's, not yours.
+- Paths in notes and Open on link cards never start a program, and cards open only web and mail links. Location and Java Web Start files show in Finder.
+- The Telegram bot's owner and the map's write key are kept in the Keychain. Agents can no longer turn on Allow Other Macs through settings: `qeeplctl remote-allow` asks you on screen.
+- The Telegram map server limits and size-checks the Mac's calls.
+
+## 0.4.525
+
+- Qeepl on two Macs now talks over an encrypted link with its own key for each pair of Macs. Update both Macs: a Mac with an older Qeepl cannot connect, and Qeepl says so.
+- The first connection after the update pairs the two Macs once: both show the same 6-digit code; check it, press Pair on the Mac that connects and Allow on the other. Macs allowed before show "Needs pairing again" in Settings until then.
+- The menu at the pointer closes when Settings, What's New or the menu bar opens.
+- The pairing alert for another Mac defaults to Deny and no longer jumps in front of other apps. Settings lists the Macs allowed to connect, with Remove.
+- Agents need a yes on screen before turning on remote access, connecting to another Mac or setting up the Telegram bot.
+- Comments from a shared note page are marked as a guest's: they never count as your answer and never wake the agent.
+- A canvas link ends by itself after 24 hours, and a guest can no longer write note markers or change lines hidden from them.
+- Links to apps and scripts show them in Finder instead of running them. Files copied from the other Mac or a server are marked as downloaded.
+- Tokens, keys and Telegram file links never reach the log, and telemetry carries no paths or names. The note share key is kept in the Keychain.
+- The canvas map in Telegram opens only for the bot's owner, and its snapshot is gone after 10 minutes.
+- Windows from the other Mac land on their cells after either Mac changes Window Gap, and both Macs settle on one docking mode and gap.
+- Idle terminals running a dev server or a script no longer go to sleep.
+- Quit and update restart no longer hang when a terminal floods output. Opening a terminal waits at most 2 seconds for a slow terminal keeper.
+- A broken session file is kept aside and its previous copy loads instead of an empty canvas. A new profile gets its own window ids, so notes and history stay apart.
+- Broken numbers, repeated windows or bad lines from the other Mac are dropped and logged without their content instead of crashing Qeepl.
+- The simple view keeps a prompt with a large screenshot and copies emoji whole. Select All in Claude's input copies wrapped lines as one line.
+- An answer picked on a question card is sent only while the terminal still asks the same question.
+- Comments posted on a shared note at the same moment all stay, and two board tasks with the same words are two cards.
+- When a dock holds a window's size, the whole dock turns coral again, not only its knob.
+
+## 0.4.524
+
+- Guests of a shared canvas no longer read a window's history unless Scroll Back is switched on in Settings.
+
+## 0.4.523
+
+- The other Mac's windows stay in their cells while Window Gap is dragged here; before, they jumped a cell or two at every step.
+
+## 0.4.522
+
+- Settings has an Appearance section in place of Theme: Color Theme, Background with Wallpaper, Loading Screen with Animation, and Highlight Working.
+
+## 0.4.521
+
+- Hover hints are Qeepl's own: the terminal font in regular weight on a small card like the menus, right at the pointer and following it.
+- A grey menu item says why at once ("Canvas Sharing is off"); close buttons, Send and numbers wait a moment, so nothing flickers on the way past.
+
+## 0.4.520
+
+- The subtitle in the Settings and What's New headers sits closer to the title.
+
+## 0.4.519
+
+- Canvas Sharing is now its own row in Integrations. Until it is on, Share Window is grey and says where to turn it on.
+- Choose what guests may do on a shared canvas: type in terminals, edit notes, scroll back, see your pointer.
+- Settings pages no longer repeat the status above each row.
+
+## 0.4.518
+
+- Setting up note sharing and the Telegram bot is now three rows, like the rest of Settings: open the page, paste the token, connect. Each step shows its own button or a check, and progress shows right in the row.
+
+## 0.4.517
+
+- Hold the middle mouse button to pan the canvas from anywhere, over windows too.
+
+## 0.4.516
+
+- The Nodes gap goes from 40 to 88 pt, with the old 64 pt in the middle.
+
+## 0.4.515
+
+- The bot takes videos and any files, not only photos: a video comes to the agent with a picture of its frames, and an album comes as one message.
+- Photos and files for an agent on the other Mac reach it: the file goes to that Mac first.
+
+## 0.4.514
+
+- Window Gap works in Nodes docking: there it sets the Nodes gap, 40 to 128 pt, and Default keeps a gap of its own.
+
+## 0.4.513
+
+- In Nodes, a note linked to a window of the other Mac stays linked through a restart of Qeepl or a dropped connection.
+
+## 0.4.512
+
+- Words for an agent on a Mac that is offline wait in the bot: Send again and Don't send under "Can't reach", and once that Mac is back the bot asks again with a Send button.
+- The bot's chat keeps one window: an agent's answer takes the place of what was there, and the next command shows in its place. Write under an answer tells you over the chat where your words go.
+- The bot's description in Telegram is in the bot's language.
+
 ## 0.4.508
 
 - A cleanup inside, Qeepl works as before. Code it no longer used is gone: the typing guess in mirrors of another Mac, the folded task list with Show more on the board, and two dozen functions nothing called. The app builds without compiler warnings.

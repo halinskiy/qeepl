@@ -9,9 +9,15 @@ import Network
 final class RemoteClient {
     static let shared = RemoteClient()
     private let snapshotTimeout: TimeInterval
+    /// How long a TLS handshake may take before a knock checks for a Mac
+    /// that runs Qeepl from before the encrypted link (it never answers
+    /// one, and closes at its own 10 s hello deadline).
+    private let handshakeTimeout: TimeInterval
 
-    init(snapshotTimeout: TimeInterval = 30) {
+    init(snapshotTimeout: TimeInterval = 30, handshakeTimeout: TimeInterval = 7) {
         self.snapshotTimeout = snapshotTimeout
+        self.handshakeTimeout = handshakeTimeout
+        try? FileManager.default.removeItem(at: Self.legacyTokensURL)
         // Light Terminals switched here: the other Mac's terminals follow it too, and their programs draw again.
         NotificationCenter.default.addObserver(forName: .qeeplTerminalAppearanceChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
@@ -52,6 +58,19 @@ final class RemoteClient {
     /// "unknown command", and a toast would ask to update it.
     static let limitsSince = "0.4.466"
     private var pendingHost: String?
+    /// A pairing with the host being connected to (26.12).
+    private var pairing: ClientPairing?
+    private var pairingTimer: Timer?
+    /// The compare question on screen.
+    private var pairingSheet: NSAlert?
+    /// Compares the codes instead of a person (tests).
+    var comparePerson: ((_ code: String, _ host: String, _ answer: @escaping (Bool) -> Void) -> Void)?
+    private var handshakeTimer: Timer?
+    /// Hosts that do not know this Mac's key: automatic attempts leave them
+    /// alone until a Connect by hand.
+    private var needsPairing: Set<String> = []
+    /// What automatic attempts already said this launch, so it is said once.
+    private var toldAbout: Set<String> = []
     private var mirrors: [String: CanvasWindowView] = [:]  // host window id -> mirror
     /// Browsers and VS Code of the host (0.4.140), by host window id.
     /// Canvas text of the host (0.4.140), by host text id.
@@ -59,12 +78,15 @@ final class RemoteClient {
     /// The host's stable id (`NoteSync.selfID` there), from its hello: the
     /// overlap rule compares it with this Mac's (0.4.140).
     private(set) var hostPeerID: String?
-    private var approveTimer: Timer?
     private var flyToNextOpened = false
     /// The first snapshot of a connection toasts and flies; later ones are
     /// silent refreshes (the host re-sends after rebuilding its canvas).
     private var sawFirstSnapshot = false
     private var hostSupportsFileTransfer = false
+    /// The host takes files without pasting them (0.4.515).
+    private var hostSupportsQuietFiles = false
+    /// A transfer to the host is running (one at a time).
+    var isSendingFiles: Bool { fileSender != nil }
     private var fileSender: RemoteFileTransferSender?
     private var fileTransferToken: UUID?
     /// The notes of both Macs on this connection (0.4.125).
@@ -102,7 +124,7 @@ final class RemoteClient {
         record.caller = near
         runs[rid] = record
         conn.send(req)
-        Log.info("run", "asked \(host) to run \(rid.prefix(8)): \(command.prefix(160))")
+        Log.info("run", "asked \(host) to run \(rid.prefix(8)): a command of \(command.utf8.count) bytes")
         return .success(record)
     }
 
@@ -115,13 +137,23 @@ final class RemoteClient {
         }
     }
 
-    private var hostsURL: URL {
-        SessionStore.directory.appendingPathComponent("remote-hosts.json")
-    }
-    private var hostTokens: [String: String] = [:]
+    /// The tokens of the link before encryption (26.12): they open nothing
+    /// here now, but a host not updated yet would still take them. The file
+    /// goes at launch, connected or not.
+    static var legacyTokensURL: URL { SessionStore.directory.appendingPathComponent("remote-hosts.json") }
 
-    /// Stable identity of this Mac's Qeepl towards hosts.
-    private var clientId: String {
+    /// Stable identity of this Mac's Qeepl towards hosts, its TLS identity
+    /// too. A test copy keeps its own in its folder: it shares the settings,
+    /// and pairing under the real Qeepl's id would replace that one's key
+    /// on the other Mac.
+    var clientId: String {
+        if RemoteBridge.isTestCopy {
+            let url = SessionStore.directory.appendingPathComponent("remote-client-id")
+            if let id = try? String(contentsOf: url, encoding: .utf8), !id.isEmpty { return id }
+            let id = UUID().uuidString
+            try? id.write(to: url, atomically: true, encoding: .utf8)
+            return id
+        }
         if let id = UserDefaults.standard.string(forKey: "RemoteClientId") { return id }
         let id = UUID().uuidString
         UserDefaults.standard.set(id, forKey: "RemoteClientId")
@@ -239,6 +271,8 @@ final class RemoteClient {
               let endpoint = RemoteReconnect.endpoint(
                 bonjour: discovered.first(where: { $0.name == target })?.endpoint,
                 routes: routes[target] ?? [], attempt: autoRouteTurn) else { return }
+        // Pairing needs a person at both Macs: never an automatic attempt (26.12).
+        guard mayConnectQuietly(target) else { return tellToPair(target) }
         autoRouteTurn += 1
         Log.info("remote", "auto-reconnecting to \(target)")
         connect(to: endpoint, name: target, auto: true)
@@ -252,7 +286,10 @@ final class RemoteClient {
     private(set) var routes: [String: [String]] = {
         guard let data = try? Data(contentsOf: RemoteClient.routesURL),
               let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: [String]] else { return [:] }
-        return dict
+        // Only Tailscale addresses, as `saveRoutes` keeps them (26.12).
+        let kept = dict.filter { $0.value.allSatisfy(RemoteClient.isTailnetRoute) }
+        if kept.count < dict.count { Log.warn("remote", "dropped \(dict.count - kept.count) saved route(s) outside Tailscale") }
+        return kept
     }()
     private var routeTurn = 0
     private var autoRouteTurn = 0
@@ -277,7 +314,27 @@ final class RemoteClient {
         routes.keys.filter { name in !discovered.contains { $0.name == name } }.sorted()
     }
 
+    /// "100.101.102.103:47823": an IPv4 address in Tailscale's 100.64.0.0/10
+    /// and a port. A host gives only these (`RemoteBridge.tailnetAddresses`);
+    /// anything else would make this Mac dial wherever the host says (26.12).
+    static func isTailnetRoute(_ route: String) -> Bool {
+        let parts = route.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let port = UInt16(parts[1]), port > 0, String(port) == parts[1] else { return false }
+        let octets = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        var addr: UInt32 = 0
+        for o in octets {
+            guard let v = UInt8(o), String(v) == o else { return false }
+            addr = addr << 8 | UInt32(v)
+        }
+        return addr >> 22 == (100 << 2 | 1)
+    }
+
     private func saveRoutes(_ list: [String], for name: String) {
+        guard list.allSatisfy(Self.isTailnetRoute) else {
+            Log.warn("remote", "\(name) sent \(list.count) route(s) not all in Tailscale; not saved")
+            return
+        }
         guard !list.isEmpty, routes[name] != list else { return }
         routes[name] = list
         if let data = try? JSONSerialization.data(withJSONObject: routes, options: [.prettyPrinted, .sortedKeys]) {
@@ -296,15 +353,23 @@ final class RemoteClient {
 
     // MARK: - Connection
 
-    func connect(to endpoint: NWEndpoint, name: String, auto: Bool = false) {
+    /// `lanMove`: the link moves to the local network (`moveToLAN`); any
+    /// other connect is a connection of its own, with its toast and the
+    /// camera's flight (26.12: one made after Disconnect mid-move had neither).
+    /// Without a pair key for `name` (or with `pair`) a connect by hand
+    /// pairs first; an automatic one does not start.
+    func connect(to endpoint: NWEndpoint, name: String, auto: Bool = false, lanMove: Bool = false, pair: Bool = false) {
         // Other Macs are Qeepl Pro (05.12).
         guard Licensing.pro else {
             if !auto { MainActor.assumeIsolated { (NSApp.delegate as? AppDelegate)?.canvas?.showSettings(.pro) } }
             return
         }
+        if auto, !mayConnectQuietly(name) { return tellToPair(name) }
+        if !auto { needsPairing.remove(name) }
+        let key = pair ? nil : PairKeys.store.key(for: PairKeys.host(name))
         disconnect()
+        movingToLAN = lanMove
         installPasteMonitorIfNeeded()
-        loadHosts()
         autoAttempt = auto
         flyOnFirstSnapshot = !auto
         pendingHost = name
@@ -312,38 +377,56 @@ final class RemoteClient {
         currentEndpoint = endpoint
         roundTrip = nil
         pingOutstanding = nil
-        let c = JSONLineConnection(NWConnection(to: endpoint,
-                                                using: JSONLineConnection.tcpParameters()))
+        let clientId = self.clientId
+        pairing = key == nil ? ClientPairing(client: clientId) : nil
+        let tlsKey = key.map { RemoteTLS.Key(identity: clientId, key: $0) } ?? .pairing
+        let c = JSONLineConnection(NWConnection(to: endpoint, using: RemoteTLS.parameters(keys: [tlsKey])))
+        c.displayName = name
         c.onReady = { [weak self, weak c] in
             guard let self, let c, self.conn === c else { return }
-            c.send(["hello": ["client": self.clientId,
+            self.handshakeTimer?.invalidate()
+            self.handshakeTimer = nil
+            // Not paired yet: the pairing goes first, inside this session
+            // on the public key; the code shows when the host's key comes.
+            if let pairing = self.pairing {
+                Log.info("remote", "pairing with \(name)")
+                c.send(pairing.start(name: Host.current().localizedName ?? "Qeepl"))
+                return
+            }
+            // Paired: the TLS handshake already proved the host holds the
+            // key; the hello proves this Mac does, in this very session.
+            guard let key, let binding = c.sessionBinding else { c.cancel(); return }
+            c.send(["hello": ["client": clientId,
                               "name": Host.current().localizedName ?? "Qeepl",
-                              "token": self.hostTokens[name] ?? "",
+                              "proof": RemoteTLS.proof(key: key, client: clientId, binding: binding),
                               "ver": RemoteBridge.appVersion,
                               "notes": NoteSync.version,
                               "peer": (self.controller?.noteSync ?? NoteSync.shared).selfID]])
-            // A first-time connection waits for a human on the host to click
-            // Allow; say so instead of looking frozen. Counted from our hello:
-            // a Mac that is slow to reach, or not there at all, asks nobody.
-            // Quiet auto attempts never toast: their sticky "Waiting for
-            // approval" used to outlive the actual reconnect.
-            guard !auto else { return }
-            self.approveTimer?.invalidate()
-            self.approveTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: false) { [weak self] _ in
-                guard let self, self.connectedHost == nil, self.conn != nil else { return }
-                Toast.shared.show(L("Click Allow on %@", "\(name)"), kind: .action, duration: nil)
-            }
         }
         c.onMessage = { [weak self, weak c] obj in
             guard let self, let c, self.conn === c else { return }
+            // A pairing session runs on a public key: nobody is proven yet,
+            // so only the pairing counts.
+            if self.pairing != nil, obj["pair"] == nil {
+                self.droppedLog.note { "a message from \(name) during the pairing: ignored" }
+                return
+            }
             self.handle(obj)
         }
         c.onClosed = { [weak self, weak c] in
             guard let self, let c, self.conn === c else { return }
-            self.connectionClosed()
+            self.connectionClosed(tls: c.tlsFailure)
         }
         conn = c
         c.start()
+        // Qeepl from before the encrypted link takes the TCP connection and
+        // never answers the TLS handshake.
+        let shake = Timer(timeInterval: handshakeTimeout, repeats: false) { [weak self, weak c] _ in
+            guard let self, let c, self.conn === c, !c.isReady else { return }
+            self.handshakeStalled(c, endpoint: endpoint, name: name, auto: auto)
+        }
+        RunLoop.main.add(shake, forMode: .common)
+        handshakeTimer = shake
         Log.info("remote", "connecting to \(name) via \(endpoint)\(auto ? " (auto)" : "")")
         // Automatic attempts stay quiet until they succeed; a failed retry
         // toasting every few seconds would be noise.
@@ -366,6 +449,7 @@ final class RemoteClient {
     }
 
     private var attemptTimer: Timer?
+    private let droppedLog = DropLog()
 
     /// Pro ended: off the other Mac, keeping where it reconnects; Pro again:
     /// back to it.
@@ -374,13 +458,14 @@ final class RemoteClient {
     }
 
     func disconnect() {
+        movingToLAN = false
         guard conn != nil else { return }
         stopPings()
         cancelFileTransfer()
         RemoteFiles.shared.hostGone()
         hostSupportsFileTransfer = false
-        approveTimer?.invalidate()
-        approveTimer = nil
+        hostSupportsQuietFiles = false
+        endPairing()
         attemptTimer?.invalidate()
         attemptTimer = nil
         conn?.onClosed = nil
@@ -407,8 +492,11 @@ final class RemoteClient {
         hostPeerID = nil
     }
 
-    private func connectionClosed(quiet: Bool = false) {
+    /// `tls`: why the TLS handshake failed, when it did.
+    private func connectionClosed(quiet: Bool = false, tls: OSStatus? = nil) {
         stopPings()
+        let wasPairing = pairing != nil
+        endPairing()
         if !quiet, movingToLAN {
             // The local network let us down before a canvas came: stay on the
             // saved route for a while.
@@ -418,8 +506,7 @@ final class RemoteClient {
         cancelFileTransfer()
         RemoteFiles.shared.hostGone()
         hostSupportsFileTransfer = false
-        approveTimer?.invalidate()
-        approveTimer = nil
+        hostSupportsQuietFiles = false
         attemptTimer?.invalidate()
         attemptTimer = nil
         let host = connectedHost ?? pendingHost
@@ -450,6 +537,18 @@ final class RemoteClient {
         // A live link that dropped retries fast again; a failed attempt keeps
         // backing off (resetting here made a dead target retry every 5 s).
         armAutoRetry(reset: wasConnected)
+        if let host, let tls, !wasConnected, !wasPairing, RemoteTLS.isUnknownKey(tls) {
+            // The other Mac does not know this Mac's key (26.12): it took the
+            // approval back, or pairs with another key. Anybody on the Wi-Fi
+            // can forge this failure, so it never starts a pairing by
+            // itself: the person chooses to pair again, and the key stays
+            // until a new one is paired.
+            Log.warn("remote", "\(host) does not know this Mac's key")
+            needsPairing.insert(host)
+            keyRefused(host, auto: autoAttempt)
+            autoAttempt = false
+            return
+        }
         if let host {
             Log.warn("remote", "connection to \(host) closed")
             if quiet {
@@ -474,7 +573,8 @@ final class RemoteClient {
     private var lanProbe: NWConnection?
     private var lanFailedAt: Date?
     /// The link is moving to the local network: no toasts on the way.
-    private var movingToLAN = false
+    /// Set by `connect` only for that move (tests set it too).
+    var movingToLAN = false
 
     var onLocalNetwork: Bool {
         if case .service = currentEndpoint { return true }
@@ -559,7 +659,7 @@ final class RemoteClient {
         conn.onClosed = nil
         conn.cancel()
         connectionClosed(quiet: true)
-        connect(to: lan, name: name, auto: true)
+        connect(to: lan, name: name, auto: true, lanMove: true)
     }
 
     private func closeNotes() {
@@ -616,7 +716,8 @@ final class RemoteClient {
             return false
         }
         func f(_ r: NSRect) -> [Double] { [r.minX, r.minY, r.width, r.height].map(Double.init) }
-        conn.send(["cmd": "link", "a": ha, "b": hb, "fa": f(a.frame), "fb": f(b.frame)])
+        // At the gap here: the host puts them on the same cells at its own (26.12).
+        conn.send(["cmd": "link", "a": ha, "b": hb, "fa": f(a.frame), "fb": f(b.frame), "gap": Double(CanvasGrid.gap)])
         Log.info("remote", "asked \(connectedHost ?? "?") to dock \(ha.prefix(8)) <-> \(hb.prefix(8))")
         Telemetry.shared.track("remote_dock")
         return true
@@ -813,10 +914,12 @@ final class RemoteClient {
     /// Sends are coalesced to ~30 Hz: the drag fires at display rate, and a
     /// flood of tiny frame lines made the host window trail jerkily. The last
     /// position always flushes, so host and mirror end up aligned.
-    private lazy var frameBatcher = Coalescer<String, NSRect>(
+    private lazy var frameBatcher = Coalescer<String, (rect: NSRect, gap: CGFloat)>(
         interval: 1.0 / 30.0,
-        emit: { [unowned self] id, f in
-            var cmd: [String: Any] = ["cmd": "frame", "id": id, "x": f.minX, "y": f.minY, "w": f.width, "h": f.height]
+        emit: { [unowned self] id, p in
+            let f = p.rect
+            var cmd: [String: Any] = ["cmd": "frame", "id": id, "x": f.minX, "y": f.minY, "w": f.width, "h": f.height,
+                                      "gap": Double(p.gap)]
             if self.controller?.isPersonDragging == true { cmd["drag"] = true; self.draggedFrameIDs.insert(id) }
             self.conn?.send(cmd)
         })
@@ -829,7 +932,7 @@ final class RemoteClient {
         draggedFrameIDs = []
         for id in ids {
             guard let w = mirrors[id], !w.isClosing else { continue }
-            frameBatcher.submit(id, w.frame)
+            frameBatcher.submit(id, (w.frame, CanvasGrid.gap))
         }
     }
 
@@ -837,15 +940,16 @@ final class RemoteClient {
         guard !applyingHostFrame, conn != nil,
               let hostId = mirrors.first(where: { $0.value === w })?.key
         else { return }
-        localMoves[hostId] = (w.frame, Date())
-        frameBatcher.submit(hostId, w.frame)
+        localMoves[hostId] = (w.frame, Date(), CanvasGrid.gap)
+        frameBatcher.submit(hostId, (w.frame, CanvasGrid.gap))
     }
 
     /// Where the host last said each of its windows stands (a snapshot or a
-    /// `frame` event), by host id.
-    private var hostFrames: [String: NSRect] = [:]
-    /// Mirrors this Mac moved itself, by host id: where to and when.
-    private var localMoves: [String: (to: NSRect, at: Date)] = [:]
+    /// `frame` event), by host id, here, with the gap here then: a regap
+    /// since puts them on the same cells (26.12).
+    private var hostFrames: [String: (rect: NSRect, gap: CGFloat)] = [:]
+    /// Mirrors this Mac moved itself, by host id: where to, when, at what gap.
+    private var localMoves: [String: (to: NSRect, at: Date, gap: CGFloat)] = [:]
 
     /// A snapshot the host built before this Mac's move and delivered after
     /// it (22.12: the Air, 36 MB behind after its restart, resynced with a
@@ -883,34 +987,40 @@ final class RemoteClient {
     /// Starts a real upload; local paths are never mistaken for host paths.
     /// The caller accepts a drag only when this returns true. All callbacks
     /// and target checks run on main, while source reads run on a worker.
+    /// `quiet` (0.4.515, the bot): the host keeps the files without pasting
+    /// them, and `done` gets their paths there, or why not; no toasts then.
     @discardableResult
-    func sendFiles(_ urls: [URL], to mirror: CanvasWindowView) -> Bool {
+    func sendFiles(_ urls: [URL], to mirror: CanvasWindowView, quiet: Bool = false,
+                   done: ((Result<[String], RemoteFileTransfer.Failure>) -> Void)? = nil) -> Bool {
+        // A refusal goes to whoever waits for the result, else into a toast.
+        func refuse(_ message: String, duration: Double = 5, button: ToastButton? = nil) -> Bool {
+            if let done { done(.failure(RemoteFileTransfer.Failure(message))) }
+            else { Toast.shared.show(message, kind: .action, duration: duration, button: button) }
+            return false
+        }
         guard let connection = conn, let host = connectedHost, !mirror.isOfflineMirror,
               let hostID = mirrors.first(where: { $0.value === mirror })?.key else {
-            Toast.shared.show(L("Reconnect to send files"), kind: .action, duration: 5)
-            return false
+            return refuse(L("Reconnect to send files"))
         }
         guard !mirror.isLocked else {
-            Toast.shared.show(L("Unlock the terminal first"), kind: .action, duration: 5,
-                              button: ToastButton(title: L("Unlock")) { [weak self, weak mirror] in
-                                  if let mirror, !mirror.isClosing { self?.controller?.setLocked(mirror, false) }
-                              })
-            return false
+            return refuse(L("Unlock the terminal first"),
+                          button: ToastButton(title: L("Unlock")) { [weak self, weak mirror] in
+                              if let mirror, !mirror.isClosing { self?.controller?.setLocked(mirror, false) }
+                          })
         }
-        guard hostSupportsFileTransfer else {
-            Toast.shared.show(L("Update Qeepl on %@ first", "\(host)"), kind: .action, duration: 7)
-            return false
+        guard hostSupportsFileTransfer, !quiet || hostSupportsQuietFiles else {
+            return refuse(L("Update Qeepl on %@ first", "\(host)"), duration: 7)
         }
         guard fileSender == nil else {
-            Toast.shared.show(L("A transfer is still running"), kind: .action, duration: 5)
-            return false
+            return refuse(L("A transfer is still running"))
         }
         guard !urls.isEmpty else { return false }
         let token = UUID()
         fileTransferToken = token
         let count = urls.count
         let label = count == 1 ? "file" : "\(count) files"
-        fileSender = RemoteFileTransferSender(urls: urls, target: hostID,
+        let loud = done == nil
+        fileSender = RemoteFileTransferSender(urls: urls, target: hostID, quiet: quiet,
             send: { [weak self, weak connection, weak mirror] request in
                 guard let self, self.fileTransferToken == token else { return }
                 guard let connection, self.conn === connection, self.connectedHost != nil,
@@ -924,7 +1034,8 @@ final class RemoteClient {
                 guard let self, self.fileTransferToken == token else { return }
                 self.fileSender = nil
                 self.fileTransferToken = nil
-                Log.info("remote", "transferred \(paths.count) file(s) to \(host), terminal \(hostID.prefix(8))")
+                Log.info("remote", "transferred \(paths.count) file(s) to \(host), terminal \(hostID.prefix(8))\(quiet ? ", quietly" : "")")
+                if let done { return done(.success(paths)) }
                 Toast.shared.show(count == 1 ? L("File sent to %@", host)
                                   : L("%d files sent to %@", count, host), kind: .success, duration: 5)
             }, failed: { [weak self, weak connection] error in
@@ -935,13 +1046,14 @@ final class RemoteClient {
                 self.fileSender = nil
                 self.fileTransferToken = nil
                 Log.error("remote", "file transfer to \(host) failed: \(error)")
+                if let done { return done(.failure(RemoteFileTransfer.Failure(error))) }
                 Toast.shared.show(error, kind: .error, duration: 7)
             }, progress: { [weak self] sent, total in
-                guard let self, self.fileTransferToken == token else { return }
+                guard let self, self.fileTransferToken == token, loud else { return }
                 let share = total == 0 ? 1 : Double(sent) / Double(total)
                 Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil, progress: share)
             })
-        Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil, progress: 0)
+        if loud { Toast.shared.show(L("Sending %@ to %@…", "\(label)", "\(host)"), kind: .progress, duration: nil, progress: 0) }
         fileSender?.start()
         return true
     }
@@ -1109,6 +1221,7 @@ final class RemoteClient {
         if let worldPoint {
             req["x"] = worldPoint.x
             req["y"] = worldPoint.y
+            req["gap"] = Double(CanvasGrid.gap)
         }
         conn.send(req)
     }
@@ -1122,26 +1235,22 @@ final class RemoteClient {
         for (id, w) in windows { w.memoryBytes = (map[id] as? NSNumber)?.uint64Value }
     }
 
-    private func handle(_ obj: [String: Any]) {
+    /// One message from the host (tests feed it events).
+    func handle(_ obj: [String: Any]) {
         // Ordering barrier: every event other than output (snapshot, open,
         // close, frame...) must see the mirrors with all earlier bytes fed.
         if (obj["event"] as? String) != "output" { flushFeeds() }
         if let hello = obj["hello"] as? [String: Any] {
-            approveTimer?.invalidate()
-            approveTimer = nil
             attemptTimer?.invalidate()
             attemptTimer = nil
             if (hello["ok"] as? Bool) == true {
                 hostSupportsFileTransfer = hello["fileTransfer"] as? Int == RemoteFileTransfer.version
+                hostSupportsQuietFiles = hello["fileQuiet"] as? Int == RemoteFileTransfer.quietVersion
                 // A stale sticky toast ("Waiting for approval…") must not
                 // outlive the successful connect: quiet auto-reconnects show
                 // no toast of their own to replace it.
                 Toast.shared.hide()
                 let host = (hello["name"] as? String) ?? pendingHost ?? "?"
-                if let token = hello["token"] as? String, let pending = pendingHost {
-                    hostTokens[pending] = token
-                    saveHosts()
-                }
                 if let list = hello["routes"] as? [String], let pending = pendingHost {
                     saveRoutes(list, for: pending)
                 }
@@ -1193,6 +1302,24 @@ final class RemoteClient {
                     Log.info("remote", "\(host) runs \(hostVer), this Mac \(RemoteBridge.appVersion): updating")
                     Toast.shared.show(L("Updating to Qeepl %2$@", "\(host)", "\(hostVer)"), kind: .info, duration: 6)
                 }
+            } else if hello["error"] as? String == "pair", let host = pendingHost {
+                // The host has no key of this Mac (26.12): pairing again needs
+                // a person at both Macs, and their choice, never this reply's.
+                Log.warn("remote", "\(host) asks this Mac to pair again")
+                needsPairing.insert(host)
+                let auto = autoAttempt
+                disconnect()
+                keyRefused(host, auto: auto)
+            } else if hello["error"] as? String == "busy" {
+                // The host is asking its person about another Mac (26.12):
+                // not a no, try again later.
+                let host = pendingHost ?? "the other Mac"
+                Log.warn("remote", "host is asking about another Mac")
+                if !autoAttempt {
+                    Toast.shared.show(L("%@ is asking about another Mac: try again in a moment", Self.shortName("\(host)")),
+                                      kind: .info, duration: 5)
+                }
+                disconnect()
             } else {
                 let host = pendingHost ?? "the other Mac"
                 Log.warn("remote", "host denied the connection")
@@ -1204,6 +1331,11 @@ final class RemoteClient {
                 }
                 disconnect()
             }
+            return
+        }
+
+        if let pair = obj["pair"] as? [String: Any] {
+            receivePairing(pair)
             return
         }
 
@@ -1232,6 +1364,10 @@ final class RemoteClient {
             return
         }
 
+        guard obj["event"] is String else {
+            droppedLog.note { "a line from \(self.connectedHost ?? "the host") without an event (\(obj.count) fields)" }
+            return
+        }
         switch obj["event"] as? String {
         case "snapshot":
             autoRouteTurn = 0
@@ -1249,9 +1385,11 @@ final class RemoteClient {
             }
             for (id, move) in localMoves {
                 guard let w = mirrors[id] else { continue }
-                if Self.keepsLocalMove(snapshot: w.frame, hostBefore: hostBefore[id], moved: move.to, at: move.at) {
+                let moved = CanvasGrid.regapped(move.to, from: move.gap)
+                if Self.keepsLocalMove(snapshot: w.frame, hostBefore: hostBefore[id].map { CanvasGrid.regapped($0.rect, from: $0.gap) },
+                                       moved: moved, at: move.at) {
                     Log.info("remote", "snapshot put \(id.prefix(8)) back where it was; it keeps this Mac's move")
-                    w.frame = move.to
+                    w.frame = moved
                 }
             }
             localMoves = localMoves.filter { Date().timeIntervalSince($0.value.at) < 60 }
@@ -1307,15 +1445,17 @@ final class RemoteClient {
                 t.removeFromSuperview()
             }
         case "frame":
+            // At the gap here (0.4.523): the host may be a step of Window Gap off.
             if let id = obj["id"] as? String, let w = mirrors[id],
                let x = num(obj["x"]), let y = num(obj["y"]),
                let wd = num(obj["w"]), let h = num(obj["h"]),
-               controller?.holdRegapFrame(w, CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))) != true {
+               case let rect = CanvasGrid.peerFrame(CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h)), obj),
+               controller?.holdRegapFrame(w, rect) != true {
                 applyingHostFrame = true
-                hostFrames[id] = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))
+                hostFrames[id] = (rect, CanvasGrid.gap)
                 w.noteRemoteDrag(obj)
                 // Exactly where the host has it (0.4.140): one canvas on both Macs.
-                w.frame = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))
+                w.frame = rect
                 applyingHostFrame = false
                 controller?.scheduleMirrorOverlapCheck()
             }
@@ -1449,6 +1589,21 @@ final class RemoteClient {
               let id = info["id"] as? String,
               let x = num(info["x"]), let y = num(info["y"]),
               let wd = num(info["w"]), let h = num(info["h"]) else { return }
+        // On the same cells at the gap here (26.12): the host may have
+        // changed its gap while this Mac was away. Older hosts send none.
+        let frame = CanvasGrid.peerFrame(CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h)), info)
+        // An `open` for a window already mirrored (26.12): a second window
+        // with the same id broke every lookup by id, and the map snapshot
+        // ended the app. The mirror stays and takes the frame and title.
+        if let w = mirrors[id], !w.isClosing {
+            Log.warn("remote", "host opened \(id.prefix(8)) again; its mirror stays")
+            applyingHostFrame = true
+            w.frame = frame
+            applyingHostFrame = false
+            hostFrames[id] = (frame, CanvasGrid.gap)
+            if let t = info["title"] as? String { w.title = mirrorTitle(t) }
+            return
+        }
         let pane = RemoteTerminalPane()
         pane.onInput = { [weak self] data in
             self?.conn?.send(["cmd": "input", "id": id,
@@ -1466,10 +1621,8 @@ final class RemoteClient {
             }
             conn.send(change.request.merging(["cmd": "font-size", "id": id]) { _, new in new })
         }
-        let w = CanvasWindowView(id: "mirror-\(id)", kind: .remote, contentPane: pane,
-                                 frame: CanvasWindowView.sanitizedFrame(
-                                     NSRect(x: x, y: y, width: wd, height: h)))
-        hostFrames[id] = w.frame
+        let w = CanvasWindowView(id: "mirror-\(id)", kind: .remote, contentPane: pane, frame: frame)
+        hostFrames[id] = (w.frame, CanvasGrid.gap)
         w.title = mirrorTitle((info["title"] as? String) ?? "zsh")
         if let jobs = info["jobs"] as? String, !jobs.isEmpty { w.setJobs(RunningJob.list(info["jobsList"]), text: jobs) }
         if info["hooked"] as? Bool == true { w.markHookDriven() }
@@ -1603,18 +1756,217 @@ final class RemoteClient {
         controller?.mirrorsRemoved()
     }
 
-    // MARK: - Host tokens
+    // MARK: - Pairing (26.12)
 
-    private func loadHosts() {
-        guard let data = try? Data(contentsOf: hostsURL),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else { return }
-        hostTokens = dict
+    /// An automatic attempt needs this Mac's key for the host, and a host
+    /// that has not said it lost it.
+    private func mayConnectQuietly(_ name: String) -> Bool {
+        !needsPairing.contains(name) && PairKeys.store.key(for: PairKeys.host(name)) != nil
     }
 
-    private func saveHosts() {
-        guard let data = try? JSONSerialization.data(withJSONObject: hostTokens,
-                                                     options: [.prettyPrinted, .sortedKeys]) else { return }
-        try? data.write(to: hostsURL, options: .atomic)
+    /// Once a launch: the two Macs pair again (after the update to the
+    /// encrypted link, or the host took this Mac back). Connect pairs.
+    private func tellToPair(_ name: String) {
+        // This Mac holds a key the host turned down: pairing again is the person's choice (26.12).
+        if PairKeys.store.key(for: PairKeys.host(name)) != nil { return keyRefused(name, auto: true) }
+        guard toldAbout.insert("pair:" + name).inserted else { return }
+        Log.info("remote", "\(name) and this Mac have to pair: waiting for Connect")
+        Toast.shared.show(L("Connect to %@ again to pair the two Macs", Self.shortName(name)), kind: .action, duration: 12,
+                          button: ToastButton(title: L("Connect")) { [weak self] in
+            guard let self, let endpoint = self.endpoint(for: name) else { return }
+            self.connect(to: endpoint, name: name)
+        })
+        // Not shown (no canvas yet): say it on the next attempt.
+        if !Toast.shared.isShown { toldAbout.remove("pair:" + name) }
+    }
+
+    /// The host turned down the key this Mac holds for it (26.12). A
+    /// forged failure looks the same, so nothing pairs by itself: the
+    /// person may pair again, and the old key stays until a new one is
+    /// paired. Automatic attempts say it once a launch.
+    private func keyRefused(_ name: String, auto: Bool) {
+        guard !auto || toldAbout.insert("key:" + name).inserted else { return }
+        Log.warn("remote", "\(name) does not accept this Mac's key: waiting for Pair Again")
+        let tried = currentEndpoint
+        Toast.shared.show(L("%@ does not accept this Mac's key", Self.shortName(name)), kind: .action, duration: 12,
+                          button: ToastButton(title: L("Pair Again")) { [weak self] in self?.pairAgain(name, at: tried) })
+        if auto, !Toast.shared.isShown { toldAbout.remove("key:" + name) }
+    }
+
+    /// Pair Again, chosen by the person: a new pairing, which shows the code
+    /// on both Macs. The key this Mac holds stays until it is done.
+    /// `tried`: where the refused attempt went, when the host is not seen now.
+    func pairAgain(_ name: String, at tried: NWEndpoint? = nil) {
+        guard let endpoint = endpoint(for: name) ?? tried else {
+            Toast.shared.show(L("Could not connect to %@", Self.shortName(name)), kind: .error, duration: 5)
+            return
+        }
+        connect(to: endpoint, name: name, pair: true)
+    }
+
+    private func endPairing() {
+        pairing = nil
+        pairingTimer?.invalidate()
+        pairingTimer = nil
+        if let sheet = pairingSheet?.window, let parent = sheet.sheetParent { parent.endSheet(sheet, returnCode: .abort) }
+        pairingSheet = nil
+        handshakeTimer?.invalidate()
+        handshakeTimer = nil
+    }
+
+    /// The host's side of the pairing: its key (the code shows here), then
+    /// `paired` once both people said yes, or its no.
+    private func receivePairing(_ pair: [String: Any]) {
+        guard var p = pairing, let host = pendingHost else { return }
+        switch pair["op"] as? String {
+        case "key":
+            guard let reveal = p.receive(hostKey: pair["pub"] as? String), let code = p.code else {
+                Log.warn("remote", "\(host) sent a pairing key that gives no secret")
+                Toast.shared.show(L("Could not connect to %@", Self.shortName(host)), kind: .error, duration: 5)
+                return disconnect()
+            }
+            pairing = p
+            conn?.send(reveal)
+            Log.info("remote", "pairing with \(host): the code shows on both Macs")
+            let t = Timer(timeInterval: 180, repeats: false) { [weak self] _ in
+                guard let self, self.pairing != nil, self.pendingHost == host else { return }
+                Log.warn("remote", "pairing with \(host) timed out")
+                Toast.shared.show(L("Pairing with %@ timed out", Self.shortName(host)), kind: .error, duration: 5)
+                self.disconnect()
+            }
+            RunLoop.main.add(t, forMode: .common)
+            pairingTimer = t
+            showPairingCode(code, host: host)
+        case "paired":
+            guard p.confirmed, let key = p.pairKey else { return disconnect() }
+            PairKeys.store.set(key, for: PairKeys.host(host))
+            needsPairing.remove(host)
+            Log.info("remote", "paired with \(host)")
+            let endpoint = currentEndpoint
+            disconnect()
+            // Back with the key, as the Connect that began it.
+            if let endpoint { connect(to: endpoint, name: host) }
+        case "denied":
+            Log.warn("remote", "\(host) declined the pairing")
+            Toast.shared.show(L("%@ declined the connection", "\(host)"), kind: .error, duration: 5)
+            disconnect()
+        case "busy":
+            Log.warn("remote", "host is asking about another Mac")
+            Toast.shared.show(L("%@ is asking about another Mac: try again in a moment", Self.shortName(host)),
+                              kind: .info, duration: 5)
+            disconnect()
+        default:
+            break
+        }
+    }
+
+    /// The code here, and Pair once the person sees the same on the other
+    /// Mac: a host that is not the person's own Mac (a stranger with the
+    /// same name) gets nothing without this. A sheet on the canvas with the
+    /// code by itself, Cancel the default (26.12): one Return or one click
+    /// on a toast never pairs.
+    private func showPairingCode(_ code: String, host: String) {
+        let answer: (Bool) -> Void = { [weak self, weak c = conn] same in
+            guard let self, let c, self.conn === c, var p = self.pairing, p.code == code, !p.confirmed else { return }
+            self.pairingSheet = nil
+            guard same else {
+                Log.info("remote", "pairing with \(host) cancelled here")
+                self.disconnect()
+                return
+            }
+            p.confirmed = true
+            self.pairing = p
+            c.send(["pair": ["op": "confirm"]])
+            Log.info("remote", "the code of \(host) confirmed here")
+            Toast.shared.show(L("Click Allow on %@", Self.shortName(host)), kind: .action, duration: nil)
+        }
+        if let comparePerson { comparePerson(code, host, answer); return }
+        guard let window = NSApp.mainWindow ?? controller?.view.window else {
+            Log.warn("remote", "no window to compare the pairing code with \(host) on")
+            return disconnect()
+        }
+        Toast.shared.hide()
+        let alert = Self.pairingCompare(host: host, code: code)
+        pairingSheet = alert
+        // A sheet on the canvas, never activating Qeepl: in the background,
+        // the Dock icon bounces once and the sheet waits there.
+        alert.beginSheetModal(for: window) { response in
+            guard response != .abort else { return }
+            answer(response == .alertSecondButtonReturn)
+        }
+        if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
+    }
+
+    /// The compare question here: the host's name in the title, the code
+    /// alone below it as on the other Mac, Cancel first (Return).
+    static func pairingCompare(host: String, code: String) -> NSAlert {
+        let alert = NSAlert()
+        let name = MacName.clean(host) ?? L("the other Mac")
+        alert.messageText = L("Pair with \"%@\"?", name)
+        alert.informativeText = L("Pair only if your other Mac shows this code too:")
+        alert.accessoryView = RemoteBridge.pairingCodeView(code)
+        // NSAlert gives a Cancel button Escape, not Return: Return cancels here too.
+        alert.addButton(withTitle: L("Cancel")).keyEquivalent = "\r"
+        alert.addButton(withTitle: L("Pair"))
+        return alert
+    }
+
+    /// The handshake has not finished: a knock in clear asks whether the
+    /// other Mac runs Qeepl from before the encrypted link (that one reads
+    /// the handshake as a line and waits for a hello, and answers any line
+    /// in JSON). Only that answer says "older" (26.12): a new Mac that is
+    /// slow takes the knock too, but answers no line, and the attempt goes on.
+    private func handshakeStalled(_ c: JSONLineConnection, endpoint: NWEndpoint, name: String, auto: Bool) {
+        let knock = NWConnection(to: endpoint, using: JSONLineConnection.tcpParameters())
+        var answered = false
+        let finish = { [weak self, weak c, weak knock] (older: Bool) in
+            guard !answered else { return }
+            answered = true
+            knock?.cancel()
+            guard let self, older, let c, !c.isReady else { return }
+            if self.conn === c {
+                if self.movingToLAN {
+                    self.movingToLAN = false
+                    self.lanFailedAt = Date()
+                }
+                c.onClosed = nil
+                c.cancel()
+                self.connectionClosed(quiet: true)
+            } else if self.conn != nil {
+                return
+            }
+            // Automatic attempts say it once a launch.
+            guard !auto || self.toldAbout.insert("older:" + name).inserted else { return }
+            Log.warn("remote", "\(name) takes a connection but no encrypted link: it runs an older Qeepl")
+            Toast.shared.show(L("%@ runs an older Qeepl: update it there", Self.shortName(name)), kind: .action, duration: 8)
+        }
+        knock.stateUpdateHandler = { [weak knock] state in
+            switch state {
+            case .ready:
+                // Not a hello: a new Mac would take a hello in clear for an older Qeepl's.
+                guard let knock, let line = JSONLineConnection.line(["cmd": "ping"]) else { return finish(false) }
+                knock.send(content: line, completion: .idempotent)
+                Self.readLine(knock) { reply in finish(reply != nil) }
+            case .failed, .waiting: finish(false)
+            default: break
+            }
+        }
+        knock.start(queue: .main)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { finish(false) }
+    }
+
+    /// The first line the other end sends, as a JSON object, or nil (it
+    /// ended, or sent 4 KB without a line).
+    private static func readLine(_ nw: NWConnection, _ got: Data = Data(), done: @escaping ([String: Any]?) -> Void) {
+        nw.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, complete, error in
+            var got = got
+            if let data { got.append(data) }
+            if let nl = got.firstIndex(of: 0x0A) {
+                return done((try? JSONSerialization.jsonObject(with: got[got.startIndex..<nl])) as? [String: Any])
+            }
+            guard !complete, error == nil, got.count < 4096 else { return done(nil) }
+            readLine(nw, got, done: done)
+        }
     }
 
     /// This Mac's docking mode changed: the host takes it (0.4.484).

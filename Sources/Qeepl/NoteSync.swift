@@ -170,7 +170,8 @@ final class NoteSync {
         for ch in subscribers() {
             for (w, _) in ownNotes() where !w.isClosing && ch.sentFrame[w.id] != w.frame {
                 ch.sentFrame[w.id] = w.frame
-                ch.op("frame", ["id": w.id, "x": w.frame.minX, "y": w.frame.minY, "w": w.frame.width, "h": w.frame.height])
+                ch.op("frame", ["id": w.id, "x": w.frame.minX, "y": w.frame.minY, "w": w.frame.width, "h": w.frame.height,
+                                "gap": Double(CanvasGrid.gap)])
                 Log.info("notesync", "note \(w.id.prefix(8)): frame sent again to \(ch.name)")
             }
         }
@@ -203,8 +204,14 @@ final class NoteSync {
         var locked: Bool?
         /// An agent's note on the owner (0.4.425); nil from an older Qeepl.
         var agent: Bool?
+        /// The gap `x`…`h` stand at (26.12): the owner's in a state, this
+        /// Mac's once the copy here moved; nil from an older Qeepl.
+        var gap: Double?
 
         var frame: NSRect { NSRect(x: x, y: y, width: w, height: h) }
+        /// The frame on the same cells at the gap here: the owner may have
+        /// changed its gap while this Mac was away (26.12).
+        var frameHere: NSRect { gap.map { CanvasGrid.regapped(frame, from: CGFloat($0)) } ?? frame }
     }
 
     final class Peer {
@@ -260,9 +267,14 @@ final class NoteSync {
         }
 
         func history(_ note: String) -> [NoteJournal.Entry] {
-            guard let data = try? Data(contentsOf: historyURL(note)) else { return [] }
+            guard NoteSync.isWireID(note), let data = try? Data(contentsOf: historyURL(note)) else { return [] }
             let decoder = JSONDecoder()
-            return data.split(separator: 0x0A).compactMap { try? decoder.decode(NoteJournal.Entry.self, from: Data($0)) }
+            return data.split(separator: 0x0A).compactMap { line in
+                do { return try decoder.decode(NoteJournal.Entry.self, from: Data(line)) } catch {
+                    NoteSync.logUnreadable("history line of \(note.prefix(8))", bytes: line.count, error)
+                    return nil
+                }
+            }
         }
 
         /// The newest version kept, read from the file's tail (a history
@@ -271,6 +283,7 @@ final class NoteSync {
         private var appendsSinceTrim: [String: Int] = [:]
 
         func lastEntry(_ note: String) -> NoteJournal.Entry? {
+            guard NoteSync.isWireID(note) else { return nil }
             if let cached = tails[note] { return cached }
             let e = NoteSync.tailEntry(historyURL(note))
             tails[note] = .some(e)
@@ -280,6 +293,7 @@ final class NoteSync {
         /// Appends the owner's new versions (older or known ones are skipped);
         /// the file is cut to the last versions every 30 appends.
         func appendHistory(_ note: String, _ entries: [NoteJournal.Entry]) {
+            guard NoteSync.isWireID(note) else { return }
             let last = lastEntry(note)?.t ?? .distantPast
             let fresh = entries.filter { $0.t.timeIntervalSince(last) > 0.001 }.sorted { $0.t < $1.t }
             guard let newest = fresh.last else { return }
@@ -366,7 +380,7 @@ final class NoteSync {
         let pane = NotePane(text: n.local ?? n.text, agent: n.agent)
         pane.createdAt = n.created
         let w = CanvasWindowView(id: "mirror-" + n.id, kind: .note, contentPane: pane,
-                                 frame: CanvasWindowView.sanitizedFrame(n.frame))
+                                 frame: CanvasWindowView.sanitizedFrame(n.frameHere))
         w.isNoteMirror = true
         w.title = NotePane.titleFrom(text: pane.text)
         w.hostBadge = p.name
@@ -396,7 +410,7 @@ final class NoteSync {
     }
 
     /// The mirror's text, kept for the next launch and for the owner.
-    func mirrorChanged(_ m: RemoteNoteMirror) {
+    func mirrorChanged(_ m: RemoteNoteMirror, gap: CGFloat = CanvasGrid.gap) {
         guard let p = peers[m.peerID], var n = p.notes[m.id] else { return }
         n.text = m.hostText
         n.local = m.pane.text == m.hostText ? nil : m.pane.text
@@ -404,6 +418,7 @@ final class NoteSync {
         n.pendingConfirms = m.pendingConfirms.isEmpty ? nil : m.pendingConfirms.map { [$0.key, $0.body] }
         let f = m.window.frame
         (n.x, n.y, n.w, n.h) = (f.minX, f.minY, f.width, f.height)
+        n.gap = Double(gap)
         guard p.notes[m.id] != n else { return }
         p.notes[m.id] = n
         p.save()
@@ -424,21 +439,22 @@ final class NoteSync {
     // MARK: - Mirror actions (from the canvas)
 
     /// A regap moved this copy here (0.4.486): remember where, send nothing.
-    func mirrorSettled(_ w: CanvasWindowView) {
-        if let m = mirror(for: w) { mirrorChanged(m) }
+    func mirrorSettled(_ w: CanvasWindowView, gap: CGFloat = CanvasGrid.gap) {
+        if let m = mirror(for: w) { mirrorChanged(m, gap: gap) }
     }
 
     func mirrorFrameChanged(_ w: CanvasWindowView) {
         guard !applyingOwnerFrame, let m = mirror(for: w) else { return }
         mirrorChanged(m)
         guard let ch = m.channel else { return }
-        mirrorFrameBatcher.submit(m.id, (w.frame, ch))
+        mirrorFrameBatcher.submit(m.id, (w.frame, ch, CanvasGrid.gap))
     }
 
-    private lazy var mirrorFrameBatcher = Coalescer<String, (rect: NSRect, ch: Channel)>(
+    private lazy var mirrorFrameBatcher = Coalescer<String, (rect: NSRect, ch: Channel, gap: CGFloat)>(
         interval: 1.0 / 30.0,
         emit: { [unowned self] id, p in
-            var op: [String: Any] = ["id": id, "x": p.rect.minX, "y": p.rect.minY, "w": p.rect.width, "h": p.rect.height]
+            var op: [String: Any] = ["id": id, "x": p.rect.minX, "y": p.rect.minY, "w": p.rect.width, "h": p.rect.height,
+                                     "gap": Double(p.gap)]
             if self.controller?.isPersonDragging == true { op["drag"] = true; self.draggedMirrorIDs.insert(id) }
             p.ch.op("frame", op)
         })
@@ -453,11 +469,11 @@ final class NoteSync {
         draggedOwnIDs = []
         for id in mirrorIDs {
             guard let m = mirrors[id], let ch = m.channel, !m.window.isClosing else { continue }
-            mirrorFrameBatcher.submit(id, (m.window.frame, ch))
+            mirrorFrameBatcher.submit(id, (m.window.frame, ch, CanvasGrid.gap))
         }
         for id in ownIDs {
             guard let (own, _) = ownNote(id), !own.isClosing else { continue }
-            ownFrameBatcher.submit(id, (own.frame, nil))
+            ownFrameBatcher.submit(id, (own.frame, nil, CanvasGrid.gap))
         }
     }
 
@@ -560,6 +576,8 @@ final class NoteSync {
         var s: [String: Any] = [
             "id": id, "title": w.title,
             "x": w.frame.minX, "y": w.frame.minY, "w": w.frame.width, "h": w.frame.height,
+            // The gap the frame stands at (26.12): the copy lands on the same cells.
+            "gap": Double(CanvasGrid.gap),
             "color": pane.colorId, "created": pane.createdAt.timeIntervalSince1970,
             "locked": w.isLocked, "agent": pane.agentNote,
         ]
@@ -605,7 +623,12 @@ final class NoteSync {
     /// full resend is asked for). Missing task dates or ticks: unchanged.
     static func parseNote(_ d: [String: Any], text: String, old: PeerNote?) -> PeerNote? {
         guard let id = d["id"] as? String else { return nil }
-        func num(_ k: String) -> Double { (d[k] as? Double) ?? (d[k] as? Int).map(Double.init) ?? 0 }
+        // Not a number (-1e999 reads as infinity) counts as missing: the copy
+        // on disk could not be written with one (26.12 re-review).
+        func num(_ k: String) -> Double {
+            let v = (d[k] as? Double) ?? (d[k] as? Int).map(Double.init) ?? 0
+            return v.isFinite ? v : 0
+        }
         var n = PeerNote(id: id, text: text, local: nil, title: (d["title"] as? String) ?? NotePane.titleFrom(text: text),
                          x: num("x"), y: num("y"), w: num("w"), h: num("h"),
                          color: d["color"] as? String, created: Date(timeIntervalSince1970: num("created")))
@@ -618,6 +641,7 @@ final class NoteSync {
         n.share = d["share"] as? String
         n.locked = d["locked"] as? Bool
         n.agent = d["agent"] as? Bool
+        if let g = (d["gap"] as? NSNumber)?.doubleValue, g.isFinite, g >= 0 { n.gap = g }
         if n.w < 1 || n.h < 1 { (n.w, n.h) = (Double(PaneKind.note.defaultSize.width), Double(PaneKind.note.defaultSize.height)) }
         return n
     }
@@ -648,11 +672,47 @@ final class NoteSync {
             // A line cut by the window start is not whole: only trust the
             // last line when an earlier newline (or the file start) bounds it.
             if let last = lines.last, start == 0 || lines.count > 1 {
-                return try? JSONDecoder().decode(NoteJournal.Entry.self, from: Data(last))
+                do { return try JSONDecoder().decode(NoteJournal.Entry.self, from: Data(last)) } catch {
+                    logUnreadable("last history line of \(url.deletingPathExtension().lastPathComponent.prefix(8))", bytes: last.count, error)
+                    return nil
+                }
             }
             if start == 0 { return nil }
             window *= 4
         }
+    }
+
+    // MARK: - What the other Mac sends
+
+    /// An id of the other Mac (a Mac, a note) that may name a file or a
+    /// folder here: letters, digits and dashes, 1…64 (a UUID is 36).
+    static func isWireID(_ id: String) -> Bool {
+        let u = id.utf8
+        return (1...64).contains(u.count) && u.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5A) || (b >= 0x61 && b <= 0x7A) || b == 0x2D
+        }
+    }
+
+    private static var unreadableLogged: [String: (at: Date, skipped: Int)] = [:]
+
+    /// A line or message from the other Mac that could not be read: one
+    /// log line per kind every 30 s, with its size and the reason, never
+    /// its content (it can be any text of a note).
+    static func logUnreadable(_ what: String, bytes: @autoclosure () -> Int, _ error: Error? = nil, now: Date = Date()) {
+        let reason = error.map { e -> String in
+            if case DecodingError.dataCorrupted = e { return "not JSON" }
+            if case DecodingError.keyNotFound(let k, _) = e { return "no \(k.stringValue)" }
+            if case DecodingError.typeMismatch = e { return "wrong type" }
+            return "unreadable"
+        }
+        if let last = unreadableLogged[what], now.timeIntervalSince(last.at) < 30 {
+            unreadableLogged[what]?.skipped += 1
+            return
+        }
+        let skipped = unreadableLogged[what]?.skipped ?? 0
+        unreadableLogged[what] = (now, 0)
+        Log.warn("notesync", "skipped \(what), \(bytes()) bytes\(reason.map { ", \($0)" } ?? "")"
+                 + (skipped > 0 ? " (and \(skipped) more since the last line)" : ""))
     }
 
     // MARK: - Line patches
@@ -718,15 +778,18 @@ final class NoteSync {
     private var applyingPeerFrame: Channel?
     private var applyingOwnerFrame = false
 
-    func ownFrameChanged(_ w: CanvasWindowView) {
+    /// `gap`: the gap the frame stands at (a regap cut short settles after
+    /// the gap changed again).
+    func ownFrameChanged(_ w: CanvasWindowView, gap: CGFloat = CanvasGrid.gap) {
         guard w.kind == .note, !w.isNoteMirror, !subscribers().isEmpty else { return }
-        ownFrameBatcher.submit(w.id, (w.frame, applyingPeerFrame))
+        ownFrameBatcher.submit(w.id, (w.frame, applyingPeerFrame, gap))
     }
 
-    private lazy var ownFrameBatcher = Coalescer<String, (rect: NSRect, skip: Channel?)>(
+    private lazy var ownFrameBatcher = Coalescer<String, (rect: NSRect, skip: Channel?, gap: CGFloat)>(
         interval: 1.0 / 30.0,
         emit: { [unowned self] id, p in
-            var op: [String: Any] = ["id": id, "x": p.rect.minX, "y": p.rect.minY, "w": p.rect.width, "h": p.rect.height]
+            var op: [String: Any] = ["id": id, "x": p.rect.minX, "y": p.rect.minY, "w": p.rect.width, "h": p.rect.height,
+                                     "gap": Double(p.gap)]
             if self.controller?.isPersonDragging == true { op["drag"] = true; self.draggedOwnIDs.insert(id) }
             for ch in self.subscribers() {
                 // The sender of a move has it already.
@@ -845,8 +908,19 @@ final class NoteSync {
     func receive(_ msg: [String: Any], from ch: Channel) {
         ch.lastReceived = Date()
         let op = (msg["op"] as? String) ?? ""
+        // Ids of the other Mac name folders and files here (`Peers/<mac>/`,
+        // `history/<note>.jsonl`): only plain ones are taken (26.12; `../`
+        // left the folder).
+        if let id = msg["id"] as? String, !Self.isWireID(id) {
+            Self.logUnreadable("\(Self.isWireID(op) ? op.prefix(16) : "?") with a bad note id", bytes: id.utf8.count)
+            return
+        }
         if op == "attach" {
             guard let pid = msg["peer"] as? String, pid != selfID else { return }
+            guard Self.isWireID(pid) else {
+                Self.logUnreadable("attach with a bad Mac id", bytes: pid.utf8.count)
+                return
+            }
             ch.peerID = pid
             ch.subscribed = true
             let p = peer(pid, name: (msg["name"] as? String) ?? ch.name)
@@ -920,7 +994,8 @@ final class NoteSync {
                 (msg[k] as? Double).map { CGFloat($0) } ?? (msg[k] as? Int).map { CGFloat($0) }
             }
             guard let x = num("x"), let y = num("y"), let w = num("w"), let h = num("h") else { return }
-            let rect = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: w, height: h))
+            // At the gap here (0.4.523): the other Mac may be a step of Window Gap off.
+            let rect = CanvasGrid.peerFrame(CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: w, height: h)), msg)
             if let (own, _) = ownNote(id) {
                 applyingPeerFrame = ch
                 own.remoteMovedAt = Date()
@@ -998,14 +1073,18 @@ final class NoteSync {
         case "est-records":
             receiveEstimateRecords(msg)
         default:
-            break
+            Self.logUnreadable("unknown op \"\(Self.isWireID(op) ? op.prefix(16) : "?")\"",
+                               bytes: (try? JSONSerialization.data(withJSONObject: msg))?.count ?? 0)
         }
     }
 
     /// A state's text from its patch; a patch that does not fit asks for
     /// the whole text and the state is skipped.
     private func readState(_ d: [String: Any], peer p: Peer, from ch: Channel, ack: Int? = nil) -> PeerNote? {
-        guard let id = d["id"] as? String else { return nil }
+        guard let id = d["id"] as? String, Self.isWireID(id) else {
+            Self.logUnreadable("note state without a good id", bytes: (d["id"] as? String)?.utf8.count ?? 0)
+            return nil
+        }
         guard let text = Self.decode(d, previous: ch.receivedText[id]) else {
             var ask: [String: Any] = ["id": id]
             if let ack { ask["ack"] = ack }   // the answer to an edit must still arrive
@@ -1033,7 +1112,8 @@ final class NoteSync {
             // Where the owner has it: a move lost while apart is not lost for
             // good (0.4.163). Not under the person's hand.
             if let m = mirrors[n.id], !m.window.isBeingDragged {
-                let rect = CanvasWindowView.sanitizedFrame(n.frame)
+                // On its cells at the gap here (26.12).
+                let rect = CanvasWindowView.sanitizedFrame(n.frameHere)
                 if m.window.frame != rect {
                     applyingOwnerFrame = true
                     m.window.frame = rect

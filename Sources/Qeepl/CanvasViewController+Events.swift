@@ -260,6 +260,11 @@ extension CanvasViewController {
                 return event
             }
         }
+        // The middle mouse button held is the hand (Kostya 25.12: «зажимаю
+        // среднюю кнопку мыши, не тянется рука»), over windows too.
+        let middle = NSEvent.addLocalMonitorForEvents(matching: [.otherMouseDown, .otherMouseDragged, .otherMouseUp]) { [weak self] event in
+            self?.handleMiddlePan(event) ?? event
+        }
         // Panes reassert their own cursors (I-beam, pointer) via tracking areas;
         // suppress that while the hand is out.
         let cursor = NSEvent.addLocalMonitorForEvents(matching: [.cursorUpdate]) { [weak self] event in
@@ -276,8 +281,50 @@ extension CanvasViewController {
         }
         let grips = installGripCursorMonitor()
         eventMonitors = [grips as Any, down as Any, wheel as Any, boxKeys as Any, toolKeys as Any,
-                         canvasKeys as Any, spaceKey as Any, spaceMouse as Any, cursor as Any,
+                         canvasKeys as Any, spaceKey as Any, spaceMouse as Any, middle as Any, cursor as Any,
                          pinch as Any]
+    }
+
+    /// Middle button down on the canvas (a window included) takes the hand
+    /// until it is let go, as Space does with the left button. Over the
+    /// toolbar, the minimap, the settings or a picture opened big it does
+    /// nothing new. Returns nil for an event it took.
+    func handleMiddlePan(_ event: NSEvent) -> NSEvent? {
+        guard [.otherMouseDown, .otherMouseDragged, .otherMouseUp].contains(event.type) else { return event }
+        let mine = event.window === view.window
+        return middlePan(event.type, button: event.buttonNumber, inCanvasWindow: mine, at: event.locationInWindow,
+                         dx: mine || middlePanning ? event.deltaX : 0, dy: mine || middlePanning ? event.deltaY : 0) ? nil : event
+    }
+
+    /// The middle pan by the facts of an event; true when it took it.
+    func middlePan(_ type: NSEvent.EventType, button: Int, inCanvasWindow: Bool, at point: NSPoint,
+                   dx: CGFloat = 0, dy: CGFloat = 0) -> Bool {
+        switch type {
+        case .otherMouseDown:
+            guard button == 2, inCanvasWindow, let content = view.window?.contentView,
+                  let h = content.hitTest(content.convert(point, from: nil)),
+                  h.isDescendant(of: scrollView) else { return false }
+            middlePanning = true
+            spaceDragging = true
+            animator.cancel()
+            NSCursor.closedHand.set()
+            return true
+        case .otherMouseDragged:
+            guard middlePanning else { return false }
+            var origin = cameraOrigin()
+            origin.x -= dx / seenZoom
+            origin.y -= dy / seenZoom
+            applyOrigin(origin)
+            return true
+        case .otherMouseUp:
+            guard middlePanning else { return false }
+            middlePanning = false
+            spaceDragging = false
+            (spacePanning || tool == .hand ? NSCursor.openHand : NSCursor.arrow).set()
+            return true
+        default:
+            return false
+        }
     }
 
     /// A new physical scroll may pan again. Momentum from before the pinch
@@ -500,6 +547,7 @@ extension CanvasViewController {
         guard spacePanning || spaceDragging else { return }
         spacePanning = false
         spaceDragging = false
+        middlePanning = false
         NSCursor.arrow.set()
     }
 

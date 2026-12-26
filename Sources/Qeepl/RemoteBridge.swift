@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import Network
 
 /// Host side of Remote canvases. When "Allow Remote Connections" is on, this
@@ -8,9 +9,14 @@ import Network
 /// output), then streamed output and window events; its keystrokes come back
 /// as `input` and land in the real pty here.
 ///
-/// Security: off by default; the first connection from a new client pops an
-/// explicit Allow/Deny alert on this Mac, an allowed client gets a token that
-/// is remembered in remote-clients.json (so reconnects are silent).
+/// Security: off by default; the link is TLS with a key per pair of Macs
+/// (`RemoteTLS`, 26.12). A new Mac pairs once: an explicit Allow/Deny alert
+/// here shows the code the other Mac shows too (`PairCode`); allowed, its
+/// key goes to the Keychain (`PairKeys`), its id to remote-pairs.json, its
+/// name to remote-client-names.json for the list in Settings, where it can be
+/// removed. Deny is the default button, one Mac is asked about at a time,
+/// a Mac told no is not asked again for two minutes, and after three nos in
+/// ten minutes nobody new is asked for ten.
 final class RemoteBridge {
     /// A window the other Mac looked at, as this Mac names it.
     static func seenHere(_ id: String) -> String {
@@ -71,11 +77,47 @@ final class RemoteBridge {
     }
 
     private var listener: NWListener?
+    /// Run once the listener (made again with new keys) takes connections,
+    /// or could not be made at all.
+    private var listenerReady: [() -> Void] = []
+    /// The port asked for when it was taken: one more try after a moment.
+    private var listenerRetry: DispatchWorkItem?
+    static var listenerRetryDelay: TimeInterval = 1
+    /// The fixed port on every address; tests take one of their own on
+    /// loopback, without Bonjour.
+    var fixedPort = RemoteBridge.port
+    var loopbackOnly = false
+    /// Where connections come in now.
+    var listeningPort: NWEndpoint.Port? { listener?.port }
+    var isListening: Bool { listener?.state == .ready }
     private var connections: [JSONLineConnection] = []
     private var subscribers: [JSONLineConnection] = []
-    private var knownClients: [String: String] = [:]  // clientId -> token
-    /// Client ids whose Allow/Deny sheet is on screen right now.
-    private var pendingApprovals: Set<String> = []
+    /// Macs allowed here, by client id: paired (their key is in `PairKeys`),
+    /// or allowed before the link was encrypted and not paired since.
+    private var pairs: [String: PairState] = [:]
+    enum PairState: String { case paired, pairAgain = "pair-again" }
+    /// The name each allowed client last gave, for Settings.
+    private var knownNames: [String: String] = [:]
+    private var clientsLoaded = false
+    /// Who is asked about now, and who was told no lately.
+    private var gate = PairingGate()
+    /// Pairings going on, by connection.
+    private var pairings: [ObjectIdentifier: HostPairing] = [:]
+    /// The question to ask about a Mac that pairs (tests answer it themselves).
+    var askPerson: ((_ pairing: HostPairing, _ answer: @escaping (Bool) -> Void) -> Void)?
+    /// How long a pairing may wait for the other Mac's key, and for its person once allowed here.
+    static var revealTimeout: TimeInterval = 10
+    static var confirmTimeout: TimeInterval = 180
+    private let refusedLog = DropLog()
+    private let droppedLog = DropLog()
+    private var olderPeerToldAt = Date.distantPast
+
+    /// Before a peer's hello is accepted (26.12): its longest line, how long
+    /// it may take to say hello, how many such peers at once.
+    static let helloLineLimit = 4096
+    static var helloTimeout: TimeInterval = 10
+    static let maxUnauthorized = 8
+    static let maxUnauthorizedPerAddress = 2
     private let fileTransferQueue = DispatchQueue(label: "qeepl.remote-files", qos: .utility)
     private var fileTransfers: [ObjectIdentifier: RemoteFileTransferHostSession] = [:]
     /// Notes travel both ways on a client's connection (0.4.125).
@@ -86,8 +128,18 @@ final class RemoteBridge {
         SessionStore.directory.appendingPathComponent("Transfers", isDirectory: true)
     }
 
-    private var clientsURL: URL {
+    /// The tokens of the link before encryption: read once, to list those
+    /// Macs as "pair again", then removed.
+    private var legacyClientsURL: URL {
         SessionStore.directory.appendingPathComponent("remote-clients.json")
+    }
+
+    private var pairsURL: URL {
+        SessionStore.directory.appendingPathComponent("remote-pairs.json")
+    }
+
+    private var namesURL: URL {
+        SessionStore.directory.appendingPathComponent("remote-client-names.json")
     }
 
     /// Other Macs are Qeepl Pro (05.12): the choice stays when Pro ends.
@@ -124,8 +176,14 @@ final class RemoteBridge {
         if enabled { start() }
     }
 
-    private func start(fixedPort: Bool = true) {
+    /// Takes connections (Remote on; tests call it themselves).
+    func start() { start(on: fixedPort, again: false) }
+
+    /// `port` nil: any port. `again`: the fixed port had its second try.
+    private func start(on port: NWEndpoint.Port?, again: Bool) {
         guard listener == nil else { return }
+        listenerRetry?.cancel()
+        listenerRetry = nil
         loadClients()
         if !cleanedAbandonedTransfers {
             cleanedAbandonedTransfers = true
@@ -135,18 +193,29 @@ final class RemoteBridge {
         do {
             // A fixed port lets a client dial this Mac directly over Tailscale
             // when Bonjour cannot reach it (0.4.59); taken, fall back to any.
-            let l = fixedPort
-                ? try NWListener(using: JSONLineConnection.tcpParameters(), on: Self.port)
-                : try NWListener(using: JSONLineConnection.tcpParameters())
+            // TLS only (26.12): every pair key and the public pairing key.
+            let parameters = RemoteTLS.listenerParameters(keys: listenerKeys())
+            let l: NWListener
+            if loopbackOnly {
+                parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port ?? .any)
+                l = try NWListener(using: parameters)
+            } else {
+                l = try port.map { try NWListener(using: parameters, on: $0) } ?? NWListener(using: parameters)
+            }
             l.stateUpdateHandler = { [weak self, weak l] state in
-                guard fixedPort, case .failed(let error) = state, let self, let l, self.listener === l else { return }
-                Log.warn("remote", "port \(Self.port) unavailable (\(error)); using any port")
-                l.cancel()
-                self.listener = nil
-                self.start(fixedPort: false)
+                guard let self, let l, self.listener === l else { return }
+                switch state {
+                case .ready:
+                    self.listenerStarted()
+                case .failed(let error):
+                    l.cancel()
+                    self.listener = nil
+                    self.listenerFailed(error, port: port, again: again)
+                default: break
+                }
             }
             let name = Self.advertisedName
-            l.service = NWListener.Service(name: name, type: Self.serviceType)
+            if !loopbackOnly { l.service = NWListener.Service(name: name, type: Self.serviceType) }
             l.newConnectionHandler = { [weak self] conn in
                 // Listener runs on the main queue; so do we.
                 self?.accept(conn)
@@ -156,13 +225,75 @@ final class RemoteBridge {
             Log.info("remote", "host listener started as \"\(name)\"")
         } catch {
             Log.error("remote", "listener failed to start: \(error)")
+            listenerStarted()
         }
     }
 
+    /// Up, or given up on: what waited for it goes on (a `paired` reply goes
+    /// out either way, 26.12: it used to wait for ever).
+    private func listenerStarted() {
+        let waiting = listenerReady
+        listenerReady = []
+        waiting.forEach { $0() }
+    }
+
+    /// The fixed port taken (after a pairing the old listener may still hold
+    /// it for a moment): once more after a moment, then any port.
+    private func listenerFailed(_ error: NWError, port: NWEndpoint.Port?, again: Bool) {
+        if let port, !again {
+            Log.warn("remote", "port \(port) unavailable (\(error)); trying it again")
+            let retry = DispatchWorkItem { [weak self] in
+                guard let self, self.listenerRetry != nil else { return }
+                self.listenerRetry = nil
+                self.start(on: port, again: true)
+            }
+            listenerRetry = retry
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.listenerRetryDelay, execute: retry)
+        } else if let port {
+            Log.error("remote", "port \(port) unavailable (\(error)); using any port: direct dials over Tailscale miss this Mac")
+            start(on: nil, again: true)
+        } else {
+            Log.error("remote", "listener failed: \(error)")
+            listenerStarted()
+        }
+    }
+
+    /// Every pair key and the pairing key, for the listener's TLS.
+    private func listenerKeys() -> [RemoteTLS.Key] {
+        loadClients()
+        let paired = pairs.filter { $0.value == .paired }.keys.sorted()
+        return [.pairing] + paired.compactMap { id in
+            PairKeys.store.key(for: PairKeys.client(id)).map { RemoteTLS.Key(identity: id, key: $0) }
+        }
+    }
+
+    /// The listener takes keys only when it is made: after a pairing or a
+    /// removal it is made again on the same port. Live connections stay,
+    /// and Bonjour keeps the name (tested).
+    private func rebuildListener(then done: (() -> Void)? = nil) {
+        guard let old = listener else {
+            // Its port is being tried again: the new one takes the keys as they are then.
+            if listenerRetry != nil, let done { listenerReady.append(done) } else { done?() }
+            return
+        }
+        let port = old.port
+        old.stateUpdateHandler = nil
+        old.cancel()
+        listener = nil
+        if let done { listenerReady.append(done) }
+        start(on: port ?? fixedPort, again: false)
+    }
+
     func stop() {
-        guard listener != nil else { return }
+        guard listener != nil || listenerRetry != nil else { return }
         listener?.cancel()
         listener = nil
+        listenerRetry?.cancel()
+        listenerRetry = nil
+        listenerReady = []
+        for p in pairings.values { p.dismiss?() }
+        pairings = [:]
+        gate.stopped()
         for transfer in fileTransfers.values { transfer.cancel() }
         fileTransfers = [:]
         for c in connections { c.cancel() }
@@ -176,14 +307,57 @@ final class RemoteBridge {
         Log.info("remote", "host listener stopped")
     }
 
-    private func accept(_ nwConn: NWConnection) {
+    /// Connections whose hello is not accepted (yet), not closing already.
+    private var waiting: [JSONLineConnection] { connections.filter { !$0.authorized && !$0.cancelRequested } }
+    var waitingForHello: Int { waiting.count }
+
+    func accept(_ nwConn: NWConnection) {
         let conn = JSONLineConnection(nwConn)
+        makeRoom(for: conn.remoteHost)
+        attach(conn)
+        conn.start()
+    }
+
+    /// Room for one more peer before its hello (26.12): at most two from one
+    /// address and eight in all, and the newest always gets in, so a device
+    /// holding idle sockets cannot keep the person's own Mac out. What goes
+    /// is the oldest that has not said hello, never one a person is asked about.
+    func makeRoom(for address: String?) {
+        let waiting = self.waiting
+        let mayGo = waiting.filter { pairings[ObjectIdentifier($0)] == nil }
+        let sameAddress = address.map { a in waiting.filter { $0.remoteHost == a } } ?? []
+        let old: JSONLineConnection?
+        if sameAddress.count >= Self.maxUnauthorizedPerAddress {
+            old = mayGo.first { $0.remoteHost == address }
+        } else if waiting.count >= Self.maxUnauthorized {
+            old = mayGo.first
+        } else {
+            return
+        }
+        guard let old else { return }
+        refusedLog.note { "closed the oldest of \(waiting.count) connections that have not said hello yet" }
+        old.cancel()
+    }
+
+    /// A new peer's connection, before it starts (tests attach their own).
+    func attach(_ conn: JSONLineConnection) {
+        conn.unauthorizedLineLimit = Self.helloLineLimit
+        // A peer that does not say hello in time goes; one a person is being
+        // asked about waits for the answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.helloTimeout) { [weak self, weak conn] in
+            guard let self, let conn, !conn.authorized, self.pairings[ObjectIdentifier(conn)] == nil,
+                  self.connections.contains(where: { $0 === conn }) else { return }
+            Log.warn("remote", "closed a connection from \(conn.displayName): no accepted hello in \(Int(Self.helloTimeout)) s")
+            conn.cancel()
+        }
         conn.onMessage = { [weak self, weak conn] obj in
             guard let self, let conn else { return }
             self.handle(obj, from: conn)
         }
         conn.onClosed = { [weak self, weak conn] in
             guard let self, let conn else { return }
+            self.discardPairing(conn)
+            if conn.saidPlainHello { self.olderPeerTried(conn) }
             self.fileTransfers.removeValue(forKey: ObjectIdentifier(conn))?.cancel()
             if let ch = self.noteChannels.removeValue(forKey: ObjectIdentifier(conn)) { NoteSync.shared.close(ch) }
             // Its docks to terminals here go with it (0.4.130).
@@ -205,23 +379,34 @@ final class RemoteBridge {
             }
         }
         connections.append(conn)
-        conn.start()
     }
 
     // MARK: - Protocol
 
     private func handle(_ obj: [String: Any], from conn: JSONLineConnection) {
+        // Told no and closing: the reply goes, nothing more is read (26.12).
+        guard !conn.closing else { return }
         if let hello = obj["hello"] as? [String: Any] {
             handleHello(hello, from: conn)
             return
         }
+        if let pair = obj["pair"] as? [String: Any] {
+            if !conn.authorized { handlePair(pair, from: conn) }
+            return
+        }
         guard conn.authorized else {
-            conn.send(["ok": false, "error": "unauthorized"])
+            // Before its hello only a hello or a pairing (26.12): a session
+            // on the public pairing key may pair and nothing else.
+            Log.warn("remote", "closed a connection from \(conn.displayName): a message before its hello was accepted")
+            conn.cancel()
             return
         }
         if let note = obj["note"] as? [String: Any] {
             if let ch = noteChannels[ObjectIdentifier(conn)] { NoteSync.shared.receive(note, from: ch) }
             return
+        }
+        if !(obj["cmd"] is String) {
+            droppedLog.note { "a line from \(conn.displayName) without a command (\(obj.count) fields)" }
         }
         switch obj["cmd"] as? String {
         case "file-begin", "file-chunk", "file-end", "file-commit", "file-cancel":
@@ -290,12 +475,13 @@ final class RemoteBridge {
                 Log.info("remote", "client \(conn.displayName) undocked \(a.prefix(8)) x \(b.prefix(8))")
                 return
             }
-            // The pair lands here where the other Mac shows it: side by side.
+            // The pair lands here where the other Mac shows it: side by side,
+            // on the same cells at the gap here (26.12; `gap` from 0.4.525).
             for (id, key) in [(a, "fa"), (b, "fb")] {
                 guard let f = obj[key] as? [Double], f.count == 4,
                       let w = controller.canvasWindows.first(where: { $0.id == id }), !w.isMirror else { continue }
                 frameEchoSuppressed = conn
-                w.frame = CanvasWindowView.sanitizedFrame(NSRect(x: f[0], y: f[1], width: f[2], height: f[3]))
+                w.frame = CanvasGrid.peerFrame(CanvasWindowView.sanitizedFrame(NSRect(x: f[0], y: f[1], width: f[2], height: f[3])), obj)
                 frameEchoSuppressed = nil
             }
             guard controller.linkCandidateSeam(a, b) != nil else {
@@ -380,8 +566,9 @@ final class RemoteBridge {
             var frame: NSRect?
             if let x = obj["x"] as? Double, let y = obj["y"] as? Double {
                 let size = PaneKind.terminal.defaultSize
-                frame = NSRect(x: (x - size.width / 2).rounded(), y: (y - size.height / 2).rounded(),
-                               width: size.width, height: size.height)
+                // The point is on the client's cells, at its gap (26.12).
+                frame = CanvasGrid.peerFrame(NSRect(x: (x - size.width / 2).rounded(), y: (y - size.height / 2).rounded(),
+                                                    width: size.width, height: size.height), obj)
             }
             let w = controller.addTerminal(frame: frame, focus: false)
             // Show the person at this Mac what just appeared: the window may
@@ -502,7 +689,7 @@ final class RemoteBridge {
             w.remoteMovedAt = Date()
             w.noteRemoteDrag(obj)
             frameEchoSuppressed = conn
-            w.frame = CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h))
+            w.frame = CanvasGrid.peerFrame(CanvasWindowView.sanitizedFrame(NSRect(x: x, y: y, width: wd, height: h)), obj)
             frameEchoSuppressed = nil
         default:
             conn.send(["ok": false, "error": "unknown remote command"])
@@ -548,13 +735,8 @@ final class RemoteBridge {
 
     private func handleHello(_ hello: [String: Any], from conn: JSONLineConnection) {
         let clientId = (hello["client"] as? String) ?? ""
-        let name = (hello["name"] as? String) ?? "unknown Mac"
-        let token = (hello["token"] as? String) ?? ""
-        conn.clientId = clientId
-        conn.displayName = name
-        conn.peerID = hello["peer"] as? String
-        // Qeepl for Windows says `app` in its hello; a Mac client does not.
-        conn.platform = hello["app"] != nil ? ((hello["platform"] as? String) ?? "client") : nil
+        // The name is the other side's to choose: cleaned before it shows or logs (26.12).
+        let name = MacName.clean(hello["name"]) ?? "unknown Mac"
 
         guard !clientId.isEmpty else {
             conn.send(["hello": ["ok": false, "error": "client id required"]])
@@ -562,69 +744,235 @@ final class RemoteBridge {
             return
         }
 
-        if !token.isEmpty, knownClients[clientId] == token {
-            conn.authorized = true
-            conn.send(["hello": ["ok": true, "token": token,
-                                 "name": Self.advertisedName,
-                                 "ver": Self.appVersion,
-                                 "fileTransfer": RemoteFileTransfer.version,
-                                 "notes": NoteSync.version,
-                                 "peer": self.selfPeerID,
-                                 "routes": self.directRoutes]])
-            Log.info("remote", "client \(name) reconnected")
-            openNotes(conn, hello: hello)
-            catchUpIfBehind(clientVer: hello["ver"] as? String, name: name)
+        // A paired Mac proves its key in this TLS session (26.12): the
+        // session itself only says it holds one of the keys here. Who it is
+        // goes on the connection only once proven.
+        loadClients()
+        guard pairs[clientId] == .paired, let key = PairKeys.store.key(for: PairKeys.client(clientId)) else {
+            conn.send(["hello": ["ok": false, "error": "pair"]])
+            refusedLog.note { "\(name) is not paired with this Mac: it pairs first" }
+            closeSoon(conn)
             return
         }
+        guard let binding = conn.sessionBinding,
+              RemoteTLS.proofIsValid(hello["proof"] as? String, key: key, client: clientId, binding: binding) else {
+            conn.send(["hello": ["ok": false, "error": "denied"]])
+            refusedLog.note { "a hello as \(name) without its pairing key: closed" }
+            closeSoon(conn)
+            return
+        }
+        conn.clientId = clientId
+        conn.displayName = name
+        conn.peerID = hello["peer"] as? String
+        // Qeepl for Windows says `app` in its hello; a Mac client does not.
+        conn.platform = hello["app"] != nil ? ((hello["platform"] as? String) ?? "client") : nil
+        conn.authorized = true
+        if knownNames[clientId] != name {
+            knownNames[clientId] = name
+            saveClients()
+        }
+        conn.send(["hello": ["ok": true,
+                             "name": Self.advertisedName,
+                             "ver": Self.appVersion,
+                             "fileTransfer": RemoteFileTransfer.version,
+                             "fileQuiet": RemoteFileTransfer.quietVersion,
+                             "notes": NoteSync.version,
+                             "peer": self.selfPeerID,
+                             "routes": self.directRoutes]])
+        Log.info("remote", "client \(name) connected")
+        openNotes(conn, hello: hello)
+        catchUpIfBehind(clientVer: hello["ver"] as? String, name: name)
+    }
 
-        // New client: a human on THIS Mac decides. One pending alert per
-        // clientId: an unattended Mac with a retrying client used to stack a
-        // new modal alert every ~20 s all weekend; repeat hellos now wait
-        // silently (the client's own attempt timeout handles the rest). The
-        // alert runs as a sheet, not runModal: a modal loop in a network
-        // callback also froze every IPC request (ControlServer blocks on
-        // main.sync) until someone clicked.
-        guard !pendingApprovals.contains(clientId) else { return }
-        pendingApprovals.insert(clientId)
-        let alert = NSAlert()
-        alert.messageText = L("Allow \"%@\" to control this canvas?", "\(name)")
-        alert.informativeText = L("Qeepl on %@ wants to mirror your terminals and notes: see them and type into them. Allow only your own Mac.", name)
-        alert.addButton(withTitle: L("Allow"))
-        alert.addButton(withTitle: L("Deny"))
-        NSApp.activate(ignoringOtherApps: true)
-        let clientVer = hello["ver"] as? String
-        let finish: (NSApplication.ModalResponse) -> Void = { [weak self, weak conn] response in
-            guard let self else { return }
-            self.pendingApprovals.remove(clientId)
-            guard let conn else { return }
-            if response == .alertFirstButtonReturn {
-                let newToken = UUID().uuidString
-                self.knownClients[clientId] = newToken
-                self.saveClients()
-                conn.authorized = true
-                conn.send(["hello": ["ok": true, "token": newToken,
-                                     "name": Self.advertisedName,
-                                     "ver": Self.appVersion,
-                                     "fileTransfer": RemoteFileTransfer.version,
-                                     "notes": NoteSync.version,
-                                     "peer": self.selfPeerID,
-                                     "routes": self.directRoutes]])
-                Log.info("remote", "client \(name) approved")
-                self.openNotes(conn, hello: hello)
-                Telemetry.shared.track("remote_client_approved")
-                self.catchUpIfBehind(clientVer: clientVer, name: name)
-            } else {
-                conn.send(["hello": ["ok": false, "error": "denied"]])
-                Log.info("remote", "client \(name) denied")
-                // Give the reply a moment to flush before closing.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { conn.cancel() }
+    private func closeSoon(_ conn: JSONLineConnection?) {
+        // Give the reply a moment to flush before closing; nothing it sends
+        // meanwhile is read (26.12).
+        conn?.closing = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak conn] in conn?.cancel() }
+    }
+
+    // MARK: - Pairing (26.12)
+
+    /// A new Mac pairs inside a session on the public pairing key: it
+    /// commits to its key (`start`), gets this Mac's (`key`), shows its own
+    /// (`reveal`); a person here allows it seeing the code, the person there
+    /// confirms the same code (`confirm`). Only with both the key is kept,
+    /// the listener takes it, and the other Mac hears `paired`. Deny, a
+    /// timeout or a closed connection discards everything.
+    private func handlePair(_ pair: [String: Any], from conn: JSONLineConnection) {
+        let id = ObjectIdentifier(conn)
+        switch pair["op"] as? String {
+        case "start":
+            guard pairings[id] == nil, let p = HostPairing(pair, address: conn.remoteHost) else { return refusePairing(conn) }
+            conn.clientId = p.client
+            conn.displayName = p.name
+            // A human on THIS Mac decides. One alert at a time: an unattended
+            // Mac with a retrying client used to stack a modal alert every
+            // ~20 s all weekend; another pairing of the Mac on screen waits
+            // silently (the hello timeout closes it), another Mac hears
+            // "busy", a Mac told no is refused without asking for a while.
+            let answer = gate.answer(client: p.client, address: p.address)
+            switch answer {
+            case .wait:
+                return
+            case .busy, .refused:
+                let busy = answer == .busy
+                conn.send(["pair": ["op": busy ? "busy" : "denied"]])
+                refusedLog.note { "\(p.name) \(busy ? "waits: another Mac is being asked about" : "was told no lately; refused without asking")" }
+                closeSoon(conn)
+                return
+            case .ask:
+                break
             }
+            gate.asked(p.client)
+            pairings[id] = p
+            conn.send(["pair": ["op": "key", "pub": p.publicKey.base64EncodedString(),
+                                "name": Self.advertisedName, "ver": Self.appVersion]])
+            p.timer = Timer.scheduledTimer(withTimeInterval: Self.revealTimeout, repeats: false) { [weak self, weak conn] _ in
+                guard let self, let conn, self.pairings[ObjectIdentifier(conn)]?.code == nil else { return }
+                Log.warn("remote", "\(conn.displayName) did not show its pairing key in time")
+                self.discardPairing(conn)
+                conn.cancel()
+            }
+        case "reveal":
+            guard let p = pairings[id], p.receive(clientKey: pair["pub"] as? String) else {
+                Log.warn("remote", "\(conn.displayName) sent a pairing key it did not commit to")
+                return refusePairing(conn)
+            }
+            p.timer?.invalidate()
+            p.timer = nil
+            ask(p, conn)
+        case "confirm":
+            guard let p = pairings[id], p.code != nil else { return refusePairing(conn) }
+            p.confirmed = true
+            completePairing(conn)
+        default:
+            refusePairing(conn)
+        }
+    }
+
+    private func refusePairing(_ conn: JSONLineConnection) {
+        discardPairing(conn)
+        conn.cancel()
+    }
+
+    /// The pairing of a connection that went (or broke the rules): the
+    /// question comes down, the next Mac may be asked about. `answered`:
+    /// the person here said no, and the gate heard it already.
+    private func discardPairing(_ conn: JSONLineConnection, answered: Bool = false) {
+        guard let p = pairings.removeValue(forKey: ObjectIdentifier(conn)) else { return }
+        p.timer?.invalidate()
+        p.timer = nil
+        // Gone before the answer: a no, so leaving at the last moment does
+        // not bring the question back at once (26.12).
+        if !p.allowed, !answered, gate.dropped(p.client, address: p.address) { pairingPaused() }
+        let dismiss = p.dismiss
+        p.dismiss = nil
+        dismiss?()
+    }
+
+    private func ask(_ p: HostPairing, _ conn: JSONLineConnection) {
+        let answer: (Bool) -> Void = { [weak self, weak conn, weak p] allowed in
+            guard let self, let conn, let p, self.pairings[ObjectIdentifier(conn)] === p else { return }
+            p.dismiss = nil
+            if self.gate.answered(p.client, allowed: allowed, address: p.address) { self.pairingPaused() }
+            guard allowed else {
+                conn.send(["pair": ["op": "denied"]])
+                Log.info("remote", "client \(p.name) denied")
+                self.discardPairing(conn, answered: true)
+                self.closeSoon(conn)
+                return
+            }
+            p.allowed = true
+            Log.info("remote", "\(p.name) allowed here; waiting for it to confirm the code")
+            p.timer = Timer.scheduledTimer(withTimeInterval: Self.confirmTimeout, repeats: false) { [weak self, weak conn] _ in
+                guard let self, let conn, self.pairings[ObjectIdentifier(conn)] != nil else { return }
+                Log.warn("remote", "\(conn.displayName) did not confirm the pairing code in time")
+                self.discardPairing(conn)
+                conn.cancel()
+            }
+            self.completePairing(conn)
+        }
+        if let askPerson { askPerson(p, answer); return }
+        let alert = Self.pairingQuestion(name: p.name, code: p.code ?? "", replaces: replacedName(p.client))
+        // No activate: Qeepl does not come over the app in use. The Dock
+        // icon bounces once; the sheet waits on the canvas.
+        NSApp.requestUserAttention(.informationalRequest)
+        let finish: (NSApplication.ModalResponse) -> Void = { response in answer(response == .alertSecondButtonReturn) }
+        // The other Mac went while asking: the question comes down.
+        p.dismiss = { [weak alert] in
+            guard let sheet = alert?.window, let parent = sheet.sheetParent else { return }
+            parent.endSheet(sheet, returnCode: .abort)
         }
         if let window = NSApp.mainWindow ?? controller?.view.window {
             alert.beginSheetModal(for: window, completionHandler: finish)
         } else {
             finish(alert.runModal())
         }
+    }
+
+    /// The question about a Mac that pairs (26.12): its name, cleaned, only
+    /// in the title; the code alone on a line of its own, large, so no name
+    /// can pass for it. `replaces`: the Mac this id is allowed as already.
+    static func pairingQuestion(name: String, code: String, replaces: String?) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = L("Allow \"%@\" to control this canvas?", name)
+        var info = L("Qeepl there wants to see your terminals and notes and type into them.")
+        if let replaces { info += " " + L("This replaces \"%@\".", replaces) }
+        alert.informativeText = info + " " + L("Allow only your own Mac, and only if it shows this code:")
+        alert.accessoryView = pairingCodeView(code)
+        // Deny first: it is the default, Return never allows (26.12).
+        alert.addButton(withTitle: L("Deny"))
+        alert.addButton(withTitle: L("Allow"))
+        return alert
+    }
+
+    /// The pairing code as both Macs show it: large, monospaced, by itself.
+    static func pairingCodeView(_ code: String) -> NSTextField {
+        let label = NSTextField(labelWithString: code)
+        label.font = .monospacedSystemFont(ofSize: 32, weight: .semibold)
+        label.setAccessibilityLabel(L("Pairing code %@", code))
+        label.sizeToFit()
+        return label
+    }
+
+    /// The name a client id is allowed under here already, if it is.
+    func replacedName(_ client: String) -> String? {
+        loadClients()
+        guard pairs[client] != nil else { return nil }
+        return MacName.clean(knownNames[client]) ?? L("Unknown Mac")
+    }
+
+    /// Three nos in ten minutes (26.12): nobody new is asked for ten minutes.
+    private func pairingPaused() {
+        Log.warn("remote", "\(PairingGate.pauseAfter) pairings refused or left unanswered in 10 minutes: no new Mac is asked about for 10 minutes")
+        Toast.shared.show(L("Pairing paused for 10 minutes after several refusals"), kind: .info, duration: 8)
+    }
+
+    /// Allowed here and confirmed there: the key is kept, the listener takes
+    /// it, then the other Mac hears `paired` and comes back with it.
+    private func completePairing(_ conn: JSONLineConnection) {
+        guard let p = pairings[ObjectIdentifier(conn)], p.allowed, p.confirmed, let key = p.pairKey else { return }
+        pairings[ObjectIdentifier(conn)] = nil
+        p.timer?.invalidate()
+        p.timer = nil
+        approve(p.client, name: p.name, key: key)
+        Log.info("remote", "paired with \(p.name)")
+        Telemetry.shared.track("remote_client_approved")
+        rebuildListener { [weak self, weak conn] in
+            conn?.send(["pair": ["op": "paired"]])
+            self?.closeSoon(conn)
+        }
+    }
+
+    /// Qeepl from before the encrypted link knocked (its hello came in clear,
+    /// `PlainHello`; other plain bytes say nothing on screen): said here at
+    /// most every ten minutes, it cannot read anything this Mac would tell it.
+    private func olderPeerTried(_ conn: JSONLineConnection) {
+        refusedLog.note { "a Mac with an older Qeepl tried to connect from \(conn.remoteHost ?? "?")" }
+        guard Date().timeIntervalSince(olderPeerToldAt) > 600 else { return }
+        olderPeerToldAt = Date()
+        Toast.shared.show(L("A Mac with an older Qeepl tried to connect: update Qeepl there"), kind: .info, duration: 8)
     }
 
     /// A client that speaks notes gets this Mac's notes and sends its own.
@@ -735,6 +1083,9 @@ final class RemoteBridge {
                 "loading": w.loading?.dict ?? [:],
                 "x": w.frame.minX, "y": w.frame.minY,
                 "w": w.frame.width, "h": w.frame.height,
+                // The gap the frame stands at (26.12): the client puts it on
+                // the same cells at its own gap.
+                "gap": Double(CanvasGrid.gap),
                 "buffer": pane.outputRing.base64EncodedString(),
             ]) { _, new in new }
         }
@@ -764,12 +1115,14 @@ final class RemoteBridge {
 
     /// Frame events, coalesced to ~30 Hz per window: a drag fires the didSet
     /// at display rate, and a flood of tiny lines makes mirrors lag.
-    private lazy var frameBatcher = Coalescer<String, (rect: NSRect, skip: JSONLineConnection?)>(
+    /// The gap goes along (0.4.523): the frame stands at it, and the other
+    /// Mac may be a step of Window Gap behind or ahead.
+    private lazy var frameBatcher = Coalescer<String, (rect: NSRect, skip: JSONLineConnection?, gap: CGFloat)>(
         interval: 1.0 / 30.0,
         emit: { [unowned self] id, p in
             var event: [String: Any] = ["event": "frame", "id": id,
                                         "x": p.rect.minX, "y": p.rect.minY,
-                                        "w": p.rect.width, "h": p.rect.height]
+                                        "w": p.rect.width, "h": p.rect.height, "gap": Double(p.gap)]
             // Still in the hand: the other Mac waits for the drop (0.4.160).
             if self.controller?.isPersonDragging == true { event["drag"] = true; self.draggedFrameIDs.insert(id) }
             guard let line = JSONLineConnection.line(event) else { return }
@@ -784,7 +1137,7 @@ final class RemoteBridge {
         draggedFrameIDs = []
         for id in ids {
             guard let w = controller?.canvasWindows.first(where: { $0.id == id && !$0.isClosing }) else { continue }
-            frameBatcher.submit(id, (w.frame, nil))
+            frameBatcher.submit(id, (w.frame, nil, CanvasGrid.gap))
         }
     }
 
@@ -840,7 +1193,7 @@ final class RemoteBridge {
                               "status": w.claudeStatus?.dict ?? [:],
                               "talk": SimpleTranscript.encode(pane.recentTalk() ?? []),
                               "x": w.frame.minX, "y": w.frame.minY,
-                              "w": w.frame.width, "h": w.frame.height,
+                              "w": w.frame.width, "h": w.frame.height, "gap": Double(CanvasGrid.gap),
                               "buffer": pane.outputRing.base64EncodedString()]) { _, new in new }])
     }
 
@@ -857,9 +1210,11 @@ final class RemoteBridge {
     /// not echoed back to that client (main thread, so a plain flag works).
     private var frameEchoSuppressed: JSONLineConnection?
 
-    func windowFrameChanged(_ w: CanvasWindowView) {
+    /// `gap`: the gap the frame stands at, when a regap cut short by a
+    /// newer one settles after the gap changed again.
+    func windowFrameChanged(_ w: CanvasWindowView, gap: CGFloat = CanvasGrid.gap) {
         guard !w.isMirror, Self.mirroredKinds.contains(w.kind), !subscribers.isEmpty else { return }
-        frameBatcher.submit(w.id, (w.frame, frameEchoSuppressed))
+        frameBatcher.submit(w.id, (w.frame, frameEchoSuppressed, gap))
     }
 
     /// The canvas was rebuilt wholesale (profile switch): old windows are gone
@@ -1015,16 +1370,80 @@ final class RemoteBridge {
 
     // MARK: - Known clients
 
+    /// Macs allowed to control this canvas, by the name each last gave
+    /// (Settings); `needsPairing`: allowed before the link was encrypted.
+    var approvedMacs: [(id: String, name: String, connected: Bool, needsPairing: Bool)] {
+        loadClients()
+        return pairs.map { id, state in
+            (id, knownNames[id] ?? L("Unknown Mac"), connections.contains { $0.authorized && $0.clientId == id }, state == .pairAgain)
+        }.sorted { a, b in
+            let order = a.name.localizedStandardCompare(b.name)
+            return order == .orderedSame ? a.id < b.id : order == .orderedAscending
+        }
+    }
+
+    /// A Mac paired: its key, kept with its name. The listener takes it when
+    /// made again (`completePairing`).
+    func approve(_ clientId: String, name: String, key: Data) {
+        loadClients()
+        PairKeys.store.set(key, for: PairKeys.client(clientId))
+        pairs[clientId] = .paired
+        knownNames[clientId] = name
+        saveClients()
+    }
+
+    /// Takes a Mac's approval back (Settings, 26.12): its key goes here and
+    /// from the listener, its connection closes, and its reconnect is
+    /// refused for a while instead of asking again at once. That Mac has to
+    /// pair again.
+    func revoke(_ clientId: String) {
+        loadClients()
+        let name = knownNames[clientId] ?? "a Mac"
+        let wasPaired = pairs[clientId] == .paired
+        pairs[clientId] = nil
+        knownNames[clientId] = nil
+        saveClients()
+        PairKeys.store.remove(PairKeys.client(clientId))
+        gate.revoked(clientId)
+        for c in connections where c.clientId == clientId { c.cancel() }
+        if wasPaired { rebuildListener() }
+        Log.info("remote", "approval of \(name) taken back")
+    }
+
     private func loadClients() {
-        guard let data = try? Data(contentsOf: clientsURL),
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] else { return }
-        knownClients = dict
+        guard !clientsLoaded else { return }
+        clientsLoaded = true
+        if let data = try? Data(contentsOf: pairsURL),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
+            pairs = dict.compactMapValues(PairState.init(rawValue:))
+        }
+        // The Macs allowed before the link was encrypted (26.12): their
+        // tokens grant nothing now; they are listed to pair again, and the
+        // tokens go.
+        var migrated = false
+        if let data = try? Data(contentsOf: legacyClientsURL) {
+            let tokens = ((try? JSONSerialization.jsonObject(with: data)) as? [String: Any]) ?? [:]
+            for id in tokens.keys where pairs[id] == nil { pairs[id] = .pairAgain }
+            if !tokens.isEmpty { Log.info("remote", "\(tokens.count) Mac(s) allowed before the encrypted link: they pair again") }
+            migrated = true
+        }
+        if let data = try? Data(contentsOf: namesURL),
+           let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: String] {
+            knownNames = dict.filter { pairs[$0.key] != nil }
+        }
+        if migrated {
+            saveClients()
+            try? FileManager.default.removeItem(at: legacyClientsURL)
+        }
     }
 
     private func saveClients() {
-        guard let data = try? JSONSerialization.data(withJSONObject: knownClients,
-                                                     options: [.prettyPrinted, .sortedKeys]) else { return }
-        try? data.write(to: clientsURL, options: .atomic)
+        if let data = try? JSONSerialization.data(withJSONObject: pairs.mapValues(\.rawValue), options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: pairsURL, options: .atomic)
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: knownNames, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: namesURL, options: .atomic)
+        }
     }
 }
 
@@ -1036,5 +1455,67 @@ final class LazyTIFF: NSObject, NSPasteboardItemDataProvider {
     func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
         guard type == .tiff, let tiff = NSBitmapImageRep(data: png)?.tiffRepresentation else { return }
         item.setData(tiff, forType: .tiff)
+    }
+}
+
+/// Who may be asked about on this Mac (26.12): one Mac at a time, and a Mac
+/// told no (or taken back in Settings) is refused without asking for a
+/// while, by its client id and by its address. A pairing that goes before
+/// the answer counts as a no, and after three of either in ten minutes
+/// nobody new is asked for ten minutes: a device that changes its id and
+/// address, or leaves just before the answer, cannot keep a question on
+/// screen.
+struct PairingGate {
+    enum Answer: Equatable { case ask, wait, busy, refused }
+
+    static let coolDown: TimeInterval = 120
+    static let pauseAfter = 3
+    static let pauseWindow: TimeInterval = 600
+    static let pause: TimeInterval = 600
+    /// The client being asked about now.
+    private(set) var asking: String?
+    private var refusedUntil: [String: Date] = [:]
+    private var refusals: [Date] = []
+    /// Nobody new is asked until then.
+    private(set) var pausedUntil: Date?
+
+    private func keys(_ client: String, _ address: String?) -> [String] {
+        ["id:" + client] + (address.map { ["at:" + $0] } ?? [])
+    }
+
+    func answer(client: String, address: String?, now: Date = Date()) -> Answer {
+        if keys(client, address).contains(where: { (refusedUntil[$0] ?? .distantPast) > now }) { return .refused }
+        if asking == client { return .wait }
+        if let pausedUntil, pausedUntil > now { return .refused }
+        return asking == nil ? .ask : .busy
+    }
+
+    mutating func asked(_ client: String) { asking = client }
+
+    /// The Mac asked about went before an answer: a no for its id and
+    /// address. True when this no begins the pause.
+    mutating func dropped(_ client: String, address: String?, now: Date = Date()) -> Bool {
+        answered(client, allowed: false, address: address, now: now)
+    }
+
+    /// True when this no begins the pause (said once, by the caller).
+    @discardableResult
+    mutating func answered(_ client: String, allowed: Bool, address: String?, now: Date = Date()) -> Bool {
+        if asking == client { asking = nil }
+        refusedUntil = refusedUntil.filter { $0.value > now }
+        for key in keys(client, address) { refusedUntil[key] = allowed ? nil : now.addingTimeInterval(Self.coolDown) }
+        guard !allowed else { return false }
+        refusals = refusals.filter { now.timeIntervalSince($0) < Self.pauseWindow } + [now]
+        guard refusals.count >= Self.pauseAfter, !((pausedUntil ?? .distantPast) > now) else { return false }
+        pausedUntil = now.addingTimeInterval(Self.pause)
+        refusals = []
+        return true
+    }
+
+    /// Remote went off with a question on screen.
+    mutating func stopped() { asking = nil }
+
+    mutating func revoked(_ client: String, now: Date = Date()) {
+        refusedUntil["id:" + client] = now.addingTimeInterval(Self.coolDown)
     }
 }

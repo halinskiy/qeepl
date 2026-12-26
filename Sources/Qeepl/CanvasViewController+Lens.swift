@@ -33,7 +33,7 @@ extension CanvasViewController {
 
     /// A pan: through the lens while it shows nothing undrawn, else AppKit's.
     func panThroughLens(to origin: NSPoint) -> Bool {
-        guard lensAllowed, Self.motionPicturesEnabled else { return false }
+        guard lensAllowed, Self.motionPicturesEnabled, cameraStepOnPictures() else { return false }
         motionStarted()
         guard lensShowsOnlyDrawn(origin: origin, zoom: seenZoom) else { return false }
         showThroughLens(origin: origin, zoom: seenZoom)
@@ -75,8 +75,8 @@ extension CanvasViewController {
     /// is: through the lens while that shows only what AppKit drew, else AppKit.
     func zoomCamera(to zoom: CGFloat, atWindowPoint p: NSPoint) {
         let z = max(scrollView.minMagnification, min(scrollView.maxMagnification, zoom))
-        if lensAllowed {
-            motionStarted()
+        if lensAllowed, !Self.motionPicturesEnabled || cameraStepOnPictures(.zoom) {
+            motionStarted(zoom: z)
             let anchor = seenWorldPoint(fromWindow: p)
             let origin = cameraOrigin()
             let s = seenZoom
@@ -116,8 +116,8 @@ extension CanvasViewController {
             !w.isClosing && !w.isHidden && w.frame.intersects(seen) && !drawn.contains(w.frame) && w.motionStill == nil
         }
         guard !bare.isEmpty else { return nil }
-        let scale = motionScale
-        let named = bare.prefix(4).map { "\($0.title.prefix(24)) (\($0.whyNoMotionPicture(scale: scale)))" }
+        let scale = motionScale(at: min(zoom, m)), far = zoom <= Self.farZoom
+        let named = bare.prefix(4).map { "\($0.title.prefix(24)) (\($0.whyNoMotionPicture(scale: scale, far: far)))" }
         return ("windows", "\(bare.count) at the edge without a picture: " + named.joined(separator: ", "))
     }
 

@@ -1,0 +1,65 @@
+{
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/TerminalPaste.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalPaste.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalPaste.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalPaste.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalPaste.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalPaste.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/TerminalTapPolicy.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalTapPolicy.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalTapPolicy.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalTapPolicy.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalTapPolicy.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalTapPolicy.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/TerminalViewSearch.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalViewSearch.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalViewSearch.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalViewSearch.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalViewSearch.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalViewSearch.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/TerminalWebInput.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalWebInput.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalWebInput.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalWebInput.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalWebInput.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TerminalWebInput.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/TextInputUTF16.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TextInputUTF16.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TextInputUTF16.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TextInputUTF16.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TextInputUTF16.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/TextInputUTF16.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/UnicodeWidthData.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/UnicodeWidthData.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/UnicodeWidthData.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/UnicodeWidthData.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/UnicodeWidthData.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/UnicodeWidthData.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/Utilities.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/Utilities.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/Utilities.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/Utilities.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/Utilities.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/Utilities.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/iOS/SwiftUITerminalView.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/SwiftUITerminalView.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/SwiftUITerminalView.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/SwiftUITerminalView.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/SwiftUITerminalView.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/SwiftUITerminalView.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/.build/checkouts/SwiftTerm/Sources/SwiftTerm/iOS/iOSAccessoryView.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/iOSAccessoryView.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/iOSAccessoryView.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/iOSAccessoryView.dia",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/iOSAccessoryView.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/SwiftTerm.build/Debug/SwiftTerm-t.build/Objects-normal/arm64/iOSAccessoryView.swiftdeps"
+  }
+}

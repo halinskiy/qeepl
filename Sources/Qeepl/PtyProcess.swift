@@ -228,7 +228,8 @@ final class PtyProcess {
     }
 
     /// Qeepl quits (0.4.195): stop reading and let the shell be. Waits for a
-    /// read in flight, so everything read so far has reached the delegate.
+    /// read in flight, so everything read so far has reached the delegate;
+    /// so `dataReceived` must never wait for main (`OutputTap.released`).
     func detach() {
         guard let r = run else { return }
         r.detached = true

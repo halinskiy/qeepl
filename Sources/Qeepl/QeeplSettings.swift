@@ -79,6 +79,17 @@ enum QeeplSettings {
         }
     }
 
+    /// The gap in Nodes mode (0.4.514), 40…88 pt (0.4.516); Window Gap edits it
+    /// while Nodes is on.
+    static var nodeGap: Int {
+        get { Int(CanvasGrid.nodeGap.rounded()) }
+        set {
+            let gap = CanvasGrid.clampNodeGap(CGFloat(newValue))
+            if let canvas { canvas.setNodeGap(gap) } else { CanvasGrid.nodeGap = gap }
+            changed()
+        }
+    }
+
     /// Adjacent or Nodes (0.4.480): how windows dock.
     static var dockMode: DockMode {
         get { DockMode.current }
@@ -198,6 +209,7 @@ enum QeeplSettings {
             "wallpaperBlur": wallpaperBlur,
             "wallpaperDim": wallpaperDim,
             "windowGap": windowGap,
+            "nodeGap": nodeGap,
             "dockMode": dockMode.rawValue,
             "showTools": showTools,
             "showMinimap": showMinimap,
@@ -252,6 +264,9 @@ enum QeeplSettings {
         case "windowGap":
             guard let n = number() else { return "windowGap is a number of points, 0…16" }
             windowGap = Int(n.rounded())
+        case "nodeGap":
+            guard let n = number() else { return "nodeGap is a number of points, 40…88" }
+            nodeGap = Int(n.rounded())
         case "dockMode":
             guard let m = (value as? String).flatMap({ $0.lowercased() == "default" ? .adjacent : DockMode(rawValue: $0.lowercased()) }) else {
                 return "dockMode is default (adjacent) or nodes"
@@ -282,7 +297,11 @@ enum QeeplSettings {
             case "lightTerminals": lightTerminals = b
             case "simpleClaude": simpleClaude = b
             case "loadingScreen": loadingScreen = b
-            default: allowRemote = b
+            default:
+                // On only with the person's yes on screen (26.12): any program
+                // can reach this command; `remote-allow` asks first.
+                if b, !allowRemote { return "allowRemote: turning Remote on needs the person's yes on screen; run `qeeplctl remote-allow`, which asks them" }
+                allowRemote = b
             }
         case "sleepAfter":
             let names = SleepAfter.steps.indices.map { SleepAfter.name($0) }
@@ -298,7 +317,7 @@ enum QeeplSettings {
             guard let n = number() else { return "sleepingOpacity is 0.05…1" }
             sleepingOpacity = min(1, max(0.05, n > 1 ? n / 100 : n))
         default:
-            return "unknown setting \(key); known: background, wallpaper, wallpaperBlur, wallpaperDim, windowGap, dockMode, colorTheme, highlightWorking, showTools, showMinimap, edgeGlow, sleepAfter, sleepingOpacity, darkNotes, lightTerminals, allowRemote"
+            return "unknown setting \(key); known: background, wallpaper, wallpaperBlur, wallpaperDim, windowGap, nodeGap, dockMode, colorTheme, highlightWorking, showTools, showMinimap, edgeGlow, sleepAfter, sleepingOpacity, darkNotes, lightTerminals, allowRemote"
         }
         return nil
     }

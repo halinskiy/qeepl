@@ -151,7 +151,9 @@ extension CanvasViewController {
             .subtracting(ownTasks)
         let theirSections = Set(tasks.filter { theirTasks.contains($0.text) }.compactMap(\.section)).subtracting(ownSections)
         for t in tasks where !t.archived && t.box != "x" {
-            guard let last = t.thread.last, !last.agent else { continue }
+            // The person's words only: a guest's line from the share page is
+            // never their answer and wakes nobody (26.12).
+            guard let last = t.reply else { continue }
             if !ownTasks.contains(t.text),
                theirTasks.contains(t.text) || (t.section.map(theirSections.contains) ?? false) { continue }
             // Two agents on one note (0.4.123): a task another one is on
@@ -164,11 +166,11 @@ extension CanvasViewController {
             feed.firstSeen[sig] = first
             // A note of the other Mac: its owner keeps the confirmations (0.4.132).
             // Only a sent answer (Return) reaches the agent (05.12): a pause
-            // of 30 s handed over half-written ones. A comment from the
-            // shared page came whole.
-            let confirmed = NoteText.isWebComment(last.text)
-                || (pane.remote?.isConfirmed(key: "task:" + t.text, answer: last.text)
-                    ?? NoteJournal.shared.isConfirmed(note: w.id, key: "task:" + t.text, answer: last.text))
+            // of 30 s handed over half-written ones.
+            let confirmed = last.sentAs.contains { body in
+                pane.remote?.isConfirmed(key: "task:" + t.text, answer: body)
+                    ?? NoteJournal.shared.isConfirmed(note: w.id, key: "task:" + t.text, answer: body)
+            }
             out.append(AwaitingAnswer(number: t.number, task: t.text, answer: last.text, sig: sig,
                                       settled: confirmed, fresh: !confirmed))
         }

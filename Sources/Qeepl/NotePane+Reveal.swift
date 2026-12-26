@@ -104,7 +104,8 @@ extension NotePane {
     /// Task lines whose field is open or closing, with how far: the layout
     /// manager tints them like the one under the pointer.
     func revealedTaskLines() -> [(taskLine: Int, p: CGFloat)] {
-        let ns = textView.string as NSString
+        // Asked by every draw: the stored text, not a copy of it (26.12).
+        let ns: NSString = textView.textStorage?.mutableString ?? (textView.string as NSString)
         return revealProgress.keys.compactMap { key in
             guard let line = quietLines[key], line.location > 0, line.location <= ns.length else { return nil }
             return (ns.lineRange(for: NSRange(location: line.location - 1, length: 0)).location, revealed(key))

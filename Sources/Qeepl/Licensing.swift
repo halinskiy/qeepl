@@ -9,7 +9,7 @@ import CryptoKit
 /// as Free until the year is renewed. Everyone has Pro while Qeepl is in
 /// beta, and a new person gets 14 days of it.
 enum ProFeature: String, CaseIterable {
-    case presets, lightTerminals, simpleTerminals, macs, bot, sharing, profiles
+    case presets, lightTerminals, simpleTerminals, macs, bot, sharing, canvas, profiles
 
     /// What Settings lists under Pro: a build without the bot leaves it out.
     nonisolated static var shown: [ProFeature] { allCases.filter { $0 != .bot || TelegramBot.available } }
@@ -22,6 +22,7 @@ enum ProFeature: String, CaseIterable {
         case .macs: return L("Other Macs on the same canvas")
         case .bot: return L("Telegram bot")
         case .sharing: return L("Note sharing by link")
+        case .canvas: return L("Canvas sharing by link")
         case .profiles: return L("Profiles")
         }
     }

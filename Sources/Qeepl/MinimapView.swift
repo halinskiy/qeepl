@@ -408,7 +408,20 @@ final class MinimapView: NSView, CursorProviding {
         let p = convert(event.locationInWindow, from: nil)
         guard bounds.contains(p) else { return }
         guard hasTransform else { return }
-        onTap?(p.applying(worldToMap.inverted()))
+        // The map under the pointer is drawn a little closer (hover): the
+        // click is read on the map as drawn, not on the panel (26.12: it
+        // landed off by up to 6% of the panel from the middle).
+        let layer = map.layer
+        let scale = layer?.presentation()?.transform.m11 ?? layer?.transform.m11 ?? 1
+        let onMap = Self.unzoomed(CGPoint(x: p.x - map.frame.minX, y: p.y - map.frame.minY), in: map.bounds.size, scale: scale)
+        onTap?(onMap.applying(worldToMap.inverted()))
+    }
+
+    /// A point of the panel on the map scaled by `scale` about its middle.
+    static func unzoomed(_ p: CGPoint, in size: CGSize, scale: CGFloat) -> CGPoint {
+        guard scale > 0.01, scale.isFinite else { return p }
+        let mid = CGPoint(x: size.width / 2, y: size.height / 2)
+        return CGPoint(x: mid.x + (p.x - mid.x) / scale, y: mid.y + (p.y - mid.y) / scale)
     }
 }
 

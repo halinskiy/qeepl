@@ -16,14 +16,21 @@ final class PtyKeeper {
     /// `qeeplctl` next to the app.
     var enabled: Bool
     let socketPath: String
-    private let queue = DispatchQueue(label: "qeepl.pty-keeper", qos: .userInitiated)
+    /// Internal for tests, which hold it up.
+    let queue = DispatchQueue(label: "qeepl.pty-keeper", qos: .userInitiated)
     /// Sessions taken at launch and not claimed by a window yet (main).
     private var collected: [String: Live]?
     /// Every live shell handed to the keeper, with our own copy of its pty,
     /// so a keeper that went away can be given them all again (queue).
     private var registry: [String: (pid: pid_t, fd: Int32)] = [:]
-    private var lease: Int32 = -1
-    private var leasePid = 0
+    private var lease: Int32 = -1 { didSet { publishLease() } }
+    private var leasePid = 0 { didSet { publishLease() } }
+    /// `lease` and `leasePid` as main reads them: written on the queue, read
+    /// under a lock. Main asked the queue itself (`queue.sync`) and waited
+    /// behind a keeper being started or replaced, up to 30 s (26.12 re-review).
+    private let leaseLock = NSLock()
+    private var leaseSeen = (held: false, pid: 0)
+    private func publishLease() { leaseLock.withLock { leaseSeen = (lease >= 0, leasePid) } }
     private var healthTimer: Timer?
     private var warned = false
 
@@ -68,14 +75,14 @@ final class PtyKeeper {
     /// restart no longer interrupts).
     var keepsShells: Bool {
         guard enabled else { return false }
-        return queue.sync { lease >= 0 }
+        return leaseLock.withLock { leaseSeen.held }
     }
 
     /// The keeper that answers now runs from Qeepl's copy of its own: shells
     /// it starts keep their access through updates.
     var runsFromOwnCopy: Bool {
         guard enabled else { return false }
-        let pid = queue.sync { lease >= 0 ? leasePid : 0 }
+        let pid = leaseLock.withLock { leaseSeen.held ? leaseSeen.pid : 0 }
         return pid > 0 && !KeeperHome.lostAccess(responsible: pid_t(pid), path: KeeperHome.path(of: pid_t(pid)))
     }
 
@@ -93,15 +100,20 @@ final class PtyKeeper {
         }
     }
 
+    /// How long main waits for the keeper to start a shell. A keeper being
+    /// started or replaced, or a slow one, held main up to 30 s; past this
+    /// the shell starts here and goes to the keeper once it answers (`keep`).
+    static let spawnPatience: TimeInterval = 2
+
     /// A new shell started by the keeper (0.4.398), so it belongs to the
     /// keeper's launchd job and not to this Qeepl. nil when no keeper of this
-    /// protocol answers: the caller starts the shell itself.
+    /// protocol answers in `spawnPatience`: the caller starts the shell itself.
     func spawnShell(id: String, executable: String, argv: [String], environment: [String],
                     currentDirectory: String, size: winsize) -> (pid: pid_t, fd: Int32)? {
         guard enabled else { return nil }
         startHealthChecks()
-        return queue.sync { [self] () -> (pid: pid_t, fd: Int32)? in
-            guard ensureLease(spawn: true) else { return nil }
+        let shell = Self.waitBriefly(on: queue, patience: Self.spawnPatience, work: { [self] wanted -> (pid: pid_t, fd: Int32)? in
+            guard ensureLease(spawn: true), wanted() else { return nil }
             let req: [String: Any] = ["op": "spawn", "id": id, "exe": executable, "argv": argv, "env": environment,
                                       "cwd": currentDirectory, "rows": Int(size.ws_row), "cols": Int(size.ws_col),
                                       "xpixel": Int(size.ws_xpixel), "ypixel": Int(size.ws_ypixel)]
@@ -117,7 +129,53 @@ final class PtyKeeper {
                 registry[id] = (pid, copy)
             }
             return (pid, fd)
+        }, discard: { [self] late in
+            // Came after the shell started here: the keeper's ends, before
+            // the `keep` of the one here, which is queued after this.
+            Log.warn("terminal", "pty keeper started a shell for \(id.prefix(8)) too late: ended")
+            if let entry = registry.removeValue(forKey: id) { close(entry.fd) }
+            close(late.fd)
+            _ = PtyKeep.request(socketPath, ["op": "drop", "id": id], timeout: 1)
+        }, gaveUp: {
+            Log.warn("terminal", "pty keeper is slow to start a shell for \(id.prefix(8)): starting it here")
+        })
+        return shell
+    }
+
+    private final class Handoff<T>: @unchecked Sendable {
+        let lock = NSLock()
+        var value: T?
+        var finished = false
+        var abandoned = false
+    }
+
+    /// Runs `work` on `queue` and waits for it at most `patience`. Given up
+    /// on, it runs to its end anyway (`wanted` says false from then on), and
+    /// what it still makes goes to `discard`, on the queue.
+    static func waitBriefly<T>(on queue: DispatchQueue, patience: TimeInterval,
+                               work: @escaping (_ wanted: () -> Bool) -> T?,
+                               discard: @escaping (T) -> Void, gaveUp: () -> Void = {}) -> T? {
+        let h = Handoff<T>()
+        let done = DispatchSemaphore(value: 0)
+        queue.async {
+            let made = work { h.lock.withLock { !h.abandoned } }
+            let kept = h.lock.withLock { () -> Bool in
+                guard !h.abandoned else { return false }
+                h.value = made
+                h.finished = true
+                return true
+            }
+            if !kept, let made { discard(made) }
+            done.signal()
         }
+        if done.wait(timeout: .now() + patience) == .success { return h.value }
+        let late = h.lock.withLock { () -> T?? in
+            if h.finished { return .some(h.value) }
+            h.abandoned = true
+            return nil
+        }
+        guard let late else { gaveUp(); return nil }
+        return late
     }
 
     /// The window is closed, or its shell ended.
@@ -372,6 +430,8 @@ final class PtyKeeper {
     /// app instance whose descendant loaded it. So a tiny background app of
     /// ours, an instance of its own, loads it.
     private func spawn() -> Bool {
+        // Tests run keepers of their own; none may start a launchd job.
+        guard !Self.underTests else { return false }
         // From its own copy of Qeepl: an update deletes the app's file, and
         // with it the terminals' access to Downloads, Desktop and Documents.
         guard let exe = KeeperHome.executable() ?? Self.executable else { return false }

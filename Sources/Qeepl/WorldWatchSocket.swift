@@ -30,6 +30,11 @@ final class WorldWatchSocket {
             // This is a one-request stream; further input is not a command.
             if n > 0 { self.close() }
         }
+        // The descriptor is closed only once the source let go of it: closed
+        // right after cancel() it could be reused by the next socket while
+        // the source still watched it (26.12).
+        let fd = self.fd
+        source.setCancelHandler { Darwin.close(fd) }
         self.source = source
         source.resume()
     }
@@ -88,8 +93,8 @@ final class WorldWatchSocket {
         // release; it must not be reused while the writer still holds it.
         shutdown(fd, SHUT_RDWR)
         queue.async { [self] in
-            source?.cancel(); source = nil
-            Darwin.close(fd)
+            if let source { source.cancel() } else { Darwin.close(fd) }
+            source = nil
         }
         DispatchQueue.main.async { [weak self] in self?.onClose?() }
     }

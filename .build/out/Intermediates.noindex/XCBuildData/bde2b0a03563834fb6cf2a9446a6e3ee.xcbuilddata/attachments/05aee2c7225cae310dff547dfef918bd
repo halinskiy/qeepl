@@ -1,0 +1,29 @@
+{
+  "" : {
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep-primary.dia",
+    "emit-module-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep-primary-emit-module.d",
+    "emit-module-diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep-primary-emit-module.dia",
+    "pch" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep-primary-Bridging-header.pch",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep-primary.swiftdeps"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/PtyKeep/ClaudePath.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.dia",
+    "index-unit-output-path" : "/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.o",
+    "llvm-bc" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.bc",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath.swiftdeps",
+    "swiftmodule" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/ClaudePath~partial.swiftmodule"
+  },
+  "/Users/3mpq/qeepl-showcase/Sources/PtyKeep/PtyKeep.swift" : {
+    "const-values" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.swiftconstvalues",
+    "dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.d",
+    "diagnostics" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.dia",
+    "index-unit-output-path" : "/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.o",
+    "llvm-bc" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.bc",
+    "object" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.o",
+    "swift-dependencies" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep.swiftdeps",
+    "swiftmodule" : "/Users/3mpq/qeepl-showcase/.build/out/Intermediates.noindex/Qeepl.build/Debug/PtyKeep-t.build/Objects-normal/arm64/PtyKeep~partial.swiftmodule"
+  }
+}

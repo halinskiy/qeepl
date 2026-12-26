@@ -174,7 +174,7 @@ final class RemoteRunHost {
                 pane.send(text: "{ " + command + "\n}; printf '\\033]777;qeepl-run;\(rid);%d\\007' $?\n")
             }
         }
-        Log.info("run", "\(asker) runs \(rid.prefix(8)) in \(w.id.prefix(8)): \(command.prefix(160))")
+        Log.info("run", "\(asker) runs \(rid.prefix(8)) in \(w.id.prefix(8)): a command of \(command.utf8.count) bytes")
         Telemetry.shared.track("remote_run", ["cwd": cwd != nil])
         send(run)
         prune()

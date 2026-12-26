@@ -6,8 +6,10 @@ import AppKit
 /// came after it. Text keeps its own ⌘Z: a note or canvas text being edited
 /// gets the keys first.
 enum CanvasStep {
-    /// Frames of the windows a drop (or a resize) moved, before and after.
-    case layout(before: [String: NSRect], after: [String: NSRect])
+    /// Frames of the windows a drop (or a resize) moved, before and after,
+    /// and the gap they stand at (26.12): after a change of Window Gap or
+    /// docking mode they go back to the same cells at the gap then.
+    case layout(before: [String: NSRect], after: [String: NSRect], gap: CGFloat)
     /// A window the person or an agent closed.
     case closed(ClosedWindow)
     /// A window of the other Mac closed from here (01.12: ⌘Z brought back
@@ -22,6 +24,8 @@ enum CanvasStep {
 struct ClosedWindow {
     var record: SessionWindow
     var replay: Data?
+    /// The gap its frame stands at (26.12): it reopens on the same cells.
+    var gap: CGFloat
 }
 
 extension CanvasViewController {
@@ -52,7 +56,7 @@ extension CanvasViewController {
             a[id] = f
         }
         guard !a.isEmpty else { return }
-        pushStep(.layout(before: b, after: a))
+        pushStep(.layout(before: b, after: a, gap: CanvasGrid.gap))
     }
 
     func pushStep(_ step: CanvasStep) {
@@ -79,7 +83,7 @@ extension CanvasViewController {
             record.color = n.colorId
             record.created = n.createdAt.timeIntervalSince1970
         }
-        pushStep(.closed(ClosedWindow(record: record, replay: replay)))
+        pushStep(.closed(ClosedWindow(record: record, replay: replay, gap: CanvasGrid.gap)))
     }
 
     @discardableResult
@@ -87,11 +91,11 @@ extension CanvasViewController {
         guard let step = undoSteps.popLast() else { return false }
         lastStepAt = Date()
         switch step {
-        case .layout(let before, let after):
-            applyFrames(before)
-            redoSteps.append(.layout(before: before, after: after))
+        case .layout(let before, let after, let gap):
+            applyFrames(before.mapValues { CanvasGrid.regapped($0, from: gap) })
+            redoSteps.append(.layout(before: before, after: after, gap: gap))
         case .closed(let c):
-            if let w = reopen(c) { redoSteps.append(.closed(ClosedWindow(record: c.record, replay: c.replay))); _ = w }
+            if reopen(c) != nil { redoSteps.append(.closed(c)) }
         case .closedThere(let id, let note, let peer):
             let asked = note ? noteSync.askToReopen(id: id, peer: peer) : RemoteClient.shared.requestReopenHostWindow(id: id)
             if asked { redoSteps.append(step) }
@@ -104,9 +108,9 @@ extension CanvasViewController {
         guard let step = redoSteps.popLast() else { return false }
         lastStepAt = Date()
         switch step {
-        case .layout(let before, let after):
-            applyFrames(after)
-            undoSteps.append(.layout(before: before, after: after))
+        case .layout(let before, let after, let gap):
+            applyFrames(after.mapValues { CanvasGrid.regapped($0, from: gap) })
+            undoSteps.append(.layout(before: before, after: after, gap: gap))
         case .closed(let c):
             // Closing it again records it as a new step, without wiping redo.
             let rest = redoSteps
@@ -163,7 +167,7 @@ extension CanvasViewController {
     /// with its screen and its agent's conversation, a note from the archive.
     private func reopen(_ c: ClosedWindow) -> CanvasWindowView? {
         let r = c.record
-        let frame = NSRect(x: r.x, y: r.y, width: r.w, height: r.h)
+        let frame = CanvasGrid.regapped(NSRect(x: r.x, y: r.y, width: r.w, height: r.h), from: c.gap)
         let free = CanvasGrid.isFree(CanvasGrid.slot(nearest: frame), taken: takenSlots(excluding: []))
         let w: CanvasWindowView
         if r.type == PaneKind.note.rawValue {

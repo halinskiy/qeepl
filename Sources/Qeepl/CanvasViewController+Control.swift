@@ -23,15 +23,9 @@ extension CanvasViewController {
     func handleControl(_ request: [String: Any]) -> [String: Any] {
         let cmd = (request["cmd"] as? String) ?? ""
         if !Self.unloggedRequest(cmd, request) {
-            // One line, short values (0.4.160): a whole note's text went into
-            // the log with each `note` request, 23.11 a 220 KB meeting.
-            let args = request.filter { $0.key != "cmd" && !(cmd == "terminal-input" && $0.key == "text") }
-                .map { kv -> String in
-                    var v = "\(kv.value)".replacingOccurrences(of: "\n", with: "\u{23CE}")
-                    if v.count > 160 { v = String(v.prefix(160)) + "\u{2026} (\(v.utf8.count) bytes)" }
-                    return "\(kv.key)=\(v)"
-                }.sorted().joined(separator: " ")
-            Log.info("ipc", args.isEmpty ? cmd : "\(cmd) \(args)")
+            // One line, short values; no token, key or license, and what was
+            // typed or run only as its length (26.12, `Redact`).
+            Log.info("ipc", Redact.ipcLine(cmd, request))
         }
         Telemetry.shared.bump("ipc_\(cmd)", group: "ipc")
         if let result = handleAgentControl(request) { return result }
@@ -72,7 +66,6 @@ extension CanvasViewController {
                     "agentState": w.agentState.rawValue,
                     "titleLit": w.showsWorking,
                 ]
-                if let n = w.contentPane as? NotePane { entry["text"] = n.text }
                 if w.isNoteMirror, let host = w.hostBadge { entry["host"] = host }
                 return entry
             }
@@ -295,8 +288,7 @@ extension CanvasViewController {
             // a note by id used to get a new empty one that took the focus.
             if let refused = undockedNote("note", request) { return refused }
             if let id = request["id"] as? String {
-                guard let w = canvasWindows.first(where: { $0.id == id || $0.id.hasPrefix(id) }),
-                      w.kind == .note, let pane = w.contentPane as? NotePane else {
+                guard let w = noteWindow(id), let pane = w.contentPane as? NotePane else {
                     return ["ok": false, "error": "note not found"]
                 }
                 if w.isNoteMirror {
@@ -497,7 +489,7 @@ extension CanvasViewController {
             // The windows as they show while the camera moves, with the camera
             // still: a screenshot now and one at rest compare pixel by pixel.
             let seconds = Double(num("seconds") ?? 3)
-            motionStarted()
+            motionStarted(force: true)
             let shown = canvasWindows.filter { $0.motionStill != nil }.count
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in self?.motionRested() }
             return ["ok": true, "pictures": shown, "scale": motionScale]
@@ -900,8 +892,7 @@ extension CanvasViewController {
 
         case "note-color":
             // A note's color, as the dots in its card.
-            guard let id = request["id"] as? String,
-                  let w = canvasWindows.first(where: { $0.id == id || $0.id.hasPrefix(id) }),
+            guard let w = noteWindow(request["id"] as? String),
                   let pane = w.contentPane as? NotePane else { return ["ok": false, "error": "no note \(request["id"] ?? "")"] }
             let ids = Theme.noteColors.map(\.id)
             guard let color = (request["color"] as? String)?.lowercased(), ids.contains(color) else {

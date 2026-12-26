@@ -39,7 +39,7 @@ final class ToolbarView: NSView {
             b.translatesAutoresizingMaskIntoConstraints = true
             b.frame = NSRect(x: CGFloat(i) * (Self.buttonSize + Self.spacing), y: 0,
                              width: Self.buttonSize, height: Self.buttonSize)
-            b.toolTip = "\(toolName(item.tool)) (\(item.key))"
+            b.setHoverTip(toolName(item.tool), key: item.key)
             b.setAccessibilityLabel(toolName(item.tool))
             b.onClick = { [weak self] in self?.onSelect?(item.tool) }
             addSubview(b)

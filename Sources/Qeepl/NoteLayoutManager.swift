@@ -652,3 +652,32 @@ extension NoteLayoutManager {
         }
     }
 }
+
+/// Whether a path written in a note is on this Mac (26.12): the disk is
+/// asked at most every 10 s per path. Every restyle and every board rebuild
+/// asked it of every path in the note.
+enum NotePaths {
+    static let ttl: TimeInterval = 10
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var known: [String: (exists: Bool, folder: Bool, at: Date)] = [:]
+
+    static func exists(_ fullPath: String, now: Date = Date()) -> (exists: Bool, folder: Bool) {
+        lock.lock()
+        let hit = known[fullPath]
+        lock.unlock()
+        if let hit, now.timeIntervalSince(hit.at) < ttl, now >= hit.at { return (hit.exists, hit.folder) }
+        var dir: ObjCBool = false
+        let exists = FileManager.default.fileExists(atPath: fullPath, isDirectory: &dir)
+        lock.lock()
+        if known.count > 4000 { known.removeAll() }
+        known[fullPath] = (exists, dir.boolValue, now)
+        lock.unlock()
+        return (exists, dir.boolValue)
+    }
+
+    static func forget() {
+        lock.lock()
+        known.removeAll()
+        lock.unlock()
+    }
+}

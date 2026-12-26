@@ -4,29 +4,82 @@ import AppKit
 /// windows that touch, and a docked group moves as one. Nodes: any two
 /// windows link wherever they stand, by a line drawn from one window's edge
 /// to the other; each window moves on its own and its lines follow. Nodes
-/// widens the gap between windows (`CanvasGrid.nodeGap`) so the lines run
+/// has its own, wider gap between windows (`CanvasGrid.nodeGap`, 64 unless
+/// the person set another in Nodes) so the lines run
 /// in the gaps, never over or under a window.
 enum DockMode: String, CaseIterable {
     case adjacent, nodes
 
     private static let key = "DockMode"
+    /// Read with every gap (`CanvasGrid.gap`): kept in memory (26.12).
+    private static let setting = CachedDefault<DockMode> {
+        DockMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .adjacent
+    }
 
     static var current: DockMode {
-        get { DockMode(rawValue: UserDefaults.standard.string(forKey: key) ?? "") ?? .adjacent }
-        set { UserDefaults.standard.set(newValue.rawValue, forKey: key) }
+        get { setting.value }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            setting.forget()
+        }
     }
 
     static var isNodes: Bool { current == .nodes }
 
-    /// When the mode last changed on either Mac (seconds since 1970): the
-    /// later choice wins when the two Macs meet (0.4.484).
+    /// When the mode or a gap last changed on either Mac (seconds since
+    /// 1970). Macs before 0.4.525 take the other Mac's choice when it is
+    /// later by this clock (0.4.484).
     static var changedAt: Double {
         get { UserDefaults.standard.double(forKey: "DockModeAt") }
         set { UserDefaults.standard.set(newValue, forKey: "DockModeAt") }
     }
 
+    /// The choice of mode and gaps as both Macs order it (26.12): a Lamport
+    /// count of the changes seen (a change here counts one past every change
+    /// seen), then the time of the change, then the id of the Mac that made
+    /// it. Any two choices compare the same way on both Macs, so the two
+    /// always end on one. Before, the later wall clock won, and two Macs
+    /// that never changed it (both at 0) kept different gaps.
+    struct Version: Comparable {
+        var clock: Int
+        var at: Double
+        var mac: String
+        static func < (a: Version, b: Version) -> Bool { (a.clock, a.at, a.mac) < (b.clock, b.at, b.mac) }
+    }
+
+    static var version: Version {
+        get {
+            let d = UserDefaults.standard
+            return Version(clock: d.integer(forKey: "DockModeClock"), at: changedAt,
+                           mac: d.string(forKey: "DockModeMac") ?? NoteSync.shared.selfID)
+        }
+        set {
+            UserDefaults.standard.set(newValue.clock, forKey: "DockModeClock")
+            changedAt = newValue.at
+            UserDefaults.standard.set(newValue.mac, forKey: "DockModeMac")
+        }
+    }
+
+    /// The person changed the mode or a gap here.
+    static func changedHere(now: Double = Date().timeIntervalSince1970) {
+        version = Version(clock: version.clock + 1, at: now, mac: NoteSync.shared.selfID)
+    }
+
+    /// The version a `dock-mode` message carries; nil from a Mac before
+    /// 0.4.525 (it sends only `at`).
+    static func version(of obj: [String: Any]) -> Version? {
+        guard let at = (obj["at"] as? NSNumber)?.doubleValue, at.isFinite,
+              let c = (obj["clock"] as? NSNumber)?.doubleValue, c >= 0, c < 9e15,
+              let clock = Int(exactly: c.rounded()), let mac = obj["mac"] as? String, !mac.isEmpty else { return nil }
+        return Version(clock: clock, at: at, mac: mac)
+    }
+
     /// What goes to the other Mac (`dock-mode`).
-    static var wire: [String: Any] { ["mode": current.rawValue, "gap": Double(CanvasGrid.chosenGap), "at": changedAt] }
+    static var wire: [String: Any] {
+        let v = version
+        return ["mode": current.rawValue, "gap": Double(CanvasGrid.chosenGap), "nodeGap": Double(CanvasGrid.nodeGap),
+                "at": v.at, "clock": v.clock, "mac": v.mac]
+    }
 
     var title: String { self == .adjacent ? "Default" : "Nodes" }
 }
@@ -119,10 +172,15 @@ struct NodeRoute: Equatable {
 extension CanvasViewController {
     /// The line of a link that is not a seam: every link in Nodes mode, and a
     /// link made in Nodes mode whose windows do not touch after going back.
+    /// One pass over the windows and one over the links (26.12: every other
+    /// link and every partner looked its windows up in the whole list, for
+    /// each line drawn).
     func route(of link: TerminalLink) -> NodeRoute? {
-        guard let a = canvasWindows.first(where: { $0.id == link.a }),
-              let b = canvasWindows.first(where: { $0.id == link.b }) else { return nil }
+        var byID: [String: CanvasWindowView] = [:]
+        for w in canvasWindows where byID[w.id] == nil { byID[w.id] = w }
+        guard let a = byID[link.a], let b = byID[link.b] else { return nil }
         let blocked = canvasWindows.filter { $0 !== a && $0 !== b && !$0.isClosing }.map(\.frame)
+        let all = allLinks
         // Lines that share a stretch of a gap run side by side, 10 pt apart
         // around its middle; a line alone runs down the middle (0.4.486: each
         // line was shifted by its number, alone too).
@@ -130,8 +188,8 @@ extension CanvasViewController {
         var rowLane: CGFloat = 0, colLane: CGFloat = 0
         if let mine = NodeRoute.corridors(a.frame, b.frame, gap: gap) {
             var rows: [TerminalLink] = [], cols: [TerminalLink] = []
-            for other in allLinks {
-                guard let oa = canvasWindows.first(where: { $0.id == other.a }), let ob = canvasWindows.first(where: { $0.id == other.b }),
+            for other in all {
+                guard let oa = byID[other.a], let ob = byID[other.b],
                       let c = NodeRoute.corridors(oa.frame, ob.frame, gap: gap) else { continue }
                 if abs(c.row.y - mine.row.y) < 1, c.row.x0 < mine.row.x1, mine.row.x0 < c.row.x1 { rows.append(other) }
                 if abs(c.col.x - mine.col.x) < 1, c.col.y0 < mine.col.y1, mine.col.y0 < c.col.y1 { cols.append(other) }
@@ -147,17 +205,14 @@ extension CanvasViewController {
         // partners (left to right out of the top or bottom, top to bottom
         // into a side), so they do not cross on the way out.
         func shift(_ w: CanvasWindowView, toward o: CanvasWindowView, byX: Bool) -> CGFloat {
-            let partners = partnersForLines(of: w).sorted { byX ? $0.frame.midX < $1.frame.midX : $0.frame.midY < $1.frame.midY }
+            let partners = all.compactMap { $0.other(than: w.id) }.compactMap { byID[$0] }
+                .sorted { byX ? $0.frame.midX < $1.frame.midX : $0.frame.midY < $1.frame.midY }
             guard let k = partners.firstIndex(where: { $0 === o }) else { return 0 }
             return (CGFloat(k) - CGFloat(partners.count - 1) / 2) * 56
         }
         return NodeRoute.between(a.frame, b.frame, gap: gap, rowLane: rowLane, colLane: colLane,
                                  startShift: shift(a, toward: b, byX: true), endShift: shift(b, toward: a, byX: false),
                                  blocked: blocked)
-    }
-
-    private func partnersForLines(of w: CanvasWindowView) -> [CanvasWindowView] {
-        allLinks.compactMap { $0.other(than: w.id) }.compactMap { id in canvasWindows.first { $0.id == id } }
     }
 
     /// Where a link's knob is: on its seam, else on its line.
@@ -181,7 +236,7 @@ extension CanvasViewController {
         }
         let old = CanvasGrid.gap
         DockMode.current = mode
-        DockMode.changedAt = at ?? Date().timeIntervalSince1970
+        if let at { DockMode.changedAt = at } else { DockMode.changedHere() }
         if at == nil { RemoteClient.shared.dockModeChanged(); RemoteBridge.shared.dockModeChanged() }
         regapQuietUntil = Date().addingTimeInterval(4)
         regap(from: old, animated: true)
@@ -191,8 +246,6 @@ extension CanvasViewController {
         return true
     }
 
-    /// Every local window to its cell at the current gap, from the gap `old`
-    /// it stands at now. Animated: 0.45 s, ease out.
     /// A frame of the other Mac for a mirror that is parting with this
     /// Mac's windows right now: kept as the end of its move.
     func holdRegapFrame(_ w: CanvasWindowView, _ rect: NSRect) -> Bool {
@@ -235,8 +288,19 @@ extension CanvasViewController {
         toNodes ? min(max((t - 0.3) / 0.7, 0), 1) : min(max(t / 0.65, 0), 1)
     }
 
+    /// Every window, this Mac's and the other Mac's, to its cell at the
+    /// current gap, from the gap `old` it stands at now. Animated (a change
+    /// of docking mode): `regapDuration`, 0.75 s, the windows springing into
+    /// place (`springy`, about 9% past and back) within their share of it
+    /// (`windowsPart`); else at once (Window Gap).
+    /// One at a time (26.12): a regap still under way jumps to its end
+    /// first, so this one starts from whole cells at `old`. Before, a mode
+    /// change and a Window Gap step within 0.75 s ran together, and the
+    /// first one's timer left the windows on its own gap's cells.
     func regap(from old: CGFloat, animated: Bool) {
         guard CanvasGrid.gap != old else { return }
+        finishRegap()
+        let target = CanvasGrid.gap
         let cam = camera()
         let anchor = activeWindow ?? canvasWindows.min { a, b in
             hypot(a.frame.midX - cam.center.x, a.frame.midY - cam.center.y)
@@ -289,19 +353,32 @@ extension CanvasViewController {
         func settle() {
             regapMoving = []
             regapHeld = [:]
+            // At the gap they stand at: when a newer regap cuts this one
+            // short, the gap has already changed again.
             for m in moves where !m.w.isClosing {
-                if m.w.isNoteMirror { noteSync.mirrorSettled(m.w) }
-                else if !m.w.isMirror { RemoteBridge.shared.windowFrameChanged(m.w); noteSync.ownFrameChanged(m.w) }
+                if m.w.isNoteMirror { noteSync.mirrorSettled(m.w, gap: target) }
+                else if !m.w.isMirror { RemoteBridge.shared.windowFrameChanged(m.w, gap: target); noteSync.ownFrameChanged(m.w, gap: target) }
             }
         }
         guard animated else { step(1); settle(); windowMetadataChanged(); return }
         regapAnimating = true
         // Seams and lines flow into each other on the way (0.4.487).
-        let toNodes = CanvasGrid.gap > old
+        let toNodes = target > old
         regapMorph = (0, toNodes)
         let t0 = CACurrentMediaTime(), duration = Self.regapDuration
         var frames = 0, worst = 0.0, total = 0.0
-        Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+        func end() {
+            Self.lastRegapReport = "regap \(moves.count) windows: \(frames) frames, step \(String(format: "%.1f", total / Double(max(frames, 1)))) ms avg, \(String(format: "%.1f", worst)) ms worst"
+            Log.info("dock", Self.lastRegapReport)
+            step(1)
+            regapMorph = nil
+            regapAnimating = false
+            settle()
+            if !toNodes { dropFarLinks() }
+            linkLayer.refresh()
+            windowMetadataChanged()
+        }
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             let t = min(1, (CACurrentMediaTime() - t0) / duration)
             self.regapMorph = (CGFloat(t), toNodes)
@@ -309,18 +386,18 @@ extension CanvasViewController {
             step(Self.springy(Self.windowsPart(CGFloat(t), toNodes: toNodes)))
             let took = (CACurrentMediaTime() - s0) * 1000
             frames += 1; total += took; worst = max(worst, took)
-            if t >= 1 {
-                timer.invalidate()
-                Self.lastRegapReport = "regap \(moves.count) windows: \(frames) frames, step \(String(format: "%.1f", total / Double(frames))) ms avg, \(String(format: "%.1f", worst)) ms worst"
-                Log.info("dock", Self.lastRegapReport)
-                self.regapMorph = nil
-                self.regapAnimating = false
-                settle()
-                if !toNodes { self.dropFarLinks() }
-                self.linkLayer.refresh()
-                self.windowMetadataChanged()
-            }
+            if t >= 1 { self.finishRegap() }
         }
+        regapRun = (timer, end)
+        RunLoop.main.add(timer, forMode: .default)
+    }
+
+    /// The regap under way, if any, to its end at once.
+    func finishRegap() {
+        guard let run = regapRun else { return }
+        regapRun = nil
+        run.timer.invalidate()
+        run.finish()
     }
 }
 
@@ -358,15 +435,30 @@ extension CanvasViewController {
 }
 
 extension CanvasViewController {
-    /// The other Mac's docking mode (`dock-mode`): taken when it was chosen
-    /// later than this Mac's.
+    /// The other Mac's docking mode and gaps (`dock-mode`, on every hello
+    /// both ways and on every change): taken when its version is the greater
+    /// (`DockMode.Version`), so two Macs end on one choice. A Mac before
+    /// 0.4.525 sends no version: its choice is taken when it is later by the
+    /// clock, as before (two of them that never changed it stay apart).
+    /// The gaps are held to the ranges of the sliders.
     func receiveDockMode(_ obj: [String: Any]) {
         guard let raw = obj["mode"] as? String, let mode = DockMode(rawValue: raw),
-              let at = (obj["at"] as? NSNumber)?.doubleValue, at > DockMode.changedAt else { return }
+              let at = (obj["at"] as? NSNumber)?.doubleValue, at.isFinite else { return }
+        let theirs = DockMode.version(of: obj)
+        if let theirs {
+            guard theirs > DockMode.version else { return }
+        } else {
+            guard at > DockMode.changedAt else { return }
+        }
         // The gap first, the mode after: each Mac parts its windows the same way.
-        if let gap = (obj["gap"] as? NSNumber).map({ CGFloat($0.doubleValue) }), gap >= 0, gap != CanvasGrid.chosenGap {
+        if let gap = (obj["gap"] as? NSNumber).flatMap({ CanvasGrid.clampGap(CGFloat($0.doubleValue)) }), gap != CanvasGrid.chosenGap {
             setGridGap(gap, at: at)
         }
+        if let n = (obj["nodeGap"] as? NSNumber).map({ CGFloat($0.doubleValue) }), n.isFinite, n > 0,
+           case let gap = CanvasGrid.clampNodeGap(n), gap != CanvasGrid.nodeGap {
+            setNodeGap(gap, at: at)
+        }
         setDockMode(mode, at: at)
+        if let theirs { DockMode.version = theirs }
     }
 }

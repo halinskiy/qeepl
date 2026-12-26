@@ -72,6 +72,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     /// The regap's time (0...1) and way while it runs: the link layer
     /// morphs seams into lines and back by it (0.4.487).
     var regapMorph: (t: CGFloat, toNodes: Bool)?
+    /// The animated regap under way: its timer and its end (26.12, one at a time).
+    var regapRun: (timer: Timer, finish: () -> Void)?
     /// Pairs with a window of the other Mac that is away for now (0.4.144):
     /// saved with the session, docked again when that window is back.
     var dormantLinks: [(link: TerminalLink, since: Date)] = []
@@ -172,6 +174,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         s.apply = { [weak self] dx, dy in self?.moveCamera(screenDX: dx, screenDY: dy) }
         return s
     }()
+    /// Whether the camera's moves go on pictures (`CameraLoad`).
+    lazy var cameraLoad = CameraLoad(controller: self)
     var benchResult: [String: Any]?
 
     private(set) weak var activeWindow: CanvasWindowView?
@@ -193,6 +197,8 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     var spacePanning = false
     var wheelOwnerIsCanvas: Bool?
     var spaceDragging = false
+    /// The middle mouse button is held: the hand, from anywhere on the canvas (25.12).
+    var middlePanning = false
 
     // Cached: this is on every hot path (snap, minimap, marquee, group drag,
     // several times per drag frame) and the compactMap bridges the NSArray of
@@ -457,14 +463,16 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
                                            lines: NoteText.webCommentLines(name: c.name, text: c.text))
             }
             NoteJournal.shared.snapshot(noteID, pane.text, source: "before:web")
-            // A comment from the page comes whole: it is sent, like an answer
-            // after Return (05.12), and reaches the agent at once.
-            let touched = Set(comments.compactMap(\.task))
-            for t in NoteText.tasks(in: text) where touched.isEmpty || touched.contains(t.text) {
-                guard let last = t.thread.last, !last.agent, NoteText.isWebComment(last.text) else { continue }
-                try? NoteJournal.shared.confirm(note: noteID, key: "task:" + t.text, body: last.text, text: text)
-            }
             pane.applyExternalText(text)
+            // A comment from the page comes whole: it shows sent. It is a
+            // guest's, never the person's answer, and wakes no agent; it
+            // never sends the person's draft above it either (26.12).
+            let tasks = NoteText.tasks(in: text)
+            let touched = Set(comments.compactMap { c -> String? in
+                guard let key = c.task else { return nil }
+                return tasks.contains { $0.text == key } ? key : c.n.flatMap { n in tasks.first { $0.number == n }?.text }
+            })
+            for task in touched { pane.markGuestSent(task: task) }
             w.title = NotePane.titleFrom(text: text)
             self.scheduleSessionSave()
             return comments.map(\.id)
@@ -678,7 +686,11 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
     func createProfile(named name: String) {
         guard Licensing.pro else { showSettings(.pro); return }
         persistScrollbacks()
-        let p = session.createProfile(named: name, snapshot: snapshot())
+        // The canvas goes on as the new profile; the one left keeps its copy
+        // under fresh window ids, with what is kept per window.
+        let (p, ids) = session.createProfileCopy(named: name, snapshot: snapshot())
+        NoteJournal.shared.copy(ids: ids)
+        BoardDrafts.shared.copy(ids: ids)
         Log.info("profile", "created \(p.name)")
         Telemetry.shared.track("profile_new")
     }
@@ -713,6 +725,10 @@ final class CanvasViewController: NSViewController, NSMenuItemValidation {
         if let data = session.load(), !data.windows.isEmpty {
             restore(from: data)
         } else {
+            // An empty profile: no pair of the one before stays (26.12).
+            links = []
+            dormantLinks = []
+            linksChanged()
             setCamera(center: Self.worldCenter, zoom: 1)
             addTerminal()
         }

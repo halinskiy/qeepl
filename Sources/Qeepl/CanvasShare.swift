@@ -24,7 +24,13 @@ final class CanvasShare {
         var windows: [String]
         /// Notes the guests may edit (0.4.473).
         var edit: [String]?
+        /// The link ends by itself then (26.12); nil in a link from before.
+        var expires: Date?
     }
+
+    /// A link ends by itself this long after it opened (26.12): one left on
+    /// showed the canvas to whoever had it for as long as the Mac ran.
+    static let lifetime: TimeInterval = 24 * 3600
 
     struct Guest: Equatable {
         let id: String
@@ -58,9 +64,11 @@ final class CanvasShare {
             } else {
                 UserDefaults.standard.removeObject(forKey: Self.stateKey)
             }
+            scheduleEnd()
             onChange?()
         }
     }
+    private var endTimer: Timer?
     private(set) var guests: [Guest] = []
     /// Who types where (`CanvasShare+Typing`); in memory only.
     var typing: Typing?
@@ -89,8 +97,36 @@ final class CanvasShare {
         retryEnds()
         guard let data = UserDefaults.standard.data(forKey: Self.stateKey),
               let kept = try? JSONDecoder().decode(State.self, from: data) else { return }
+        // Shared before Canvas Sharing had its switch (0.4.519): it was on.
+        if UserDefaults.standard.object(forKey: Self.enabledKey) == nil { UserDefaults.standard.set(true, forKey: Self.enabledKey) }
+        resume(kept)
+    }
+
+    /// A link kept from the last run: on again until its time is up (a link
+    /// from before 26.12 gets its 24 hours from now), else ended.
+    func resume(_ kept: State, now: Date = Date()) {
+        var kept = kept
+        if kept.expires == nil { kept.expires = now.addingTimeInterval(Self.lifetime) }
         state = kept
-        if NoteShare.shared.isAvailable { connect() }
+        if let ends = kept.expires, ends <= now { return expire(now: now) }
+        if isAvailable { connect() }
+    }
+
+    private func scheduleEnd() {
+        endTimer?.invalidate()
+        endTimer = nil
+        guard let ends = state?.expires else { return }
+        let t = Timer(fire: ends, interval: 0, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.expire() } }
+        RunLoop.main.add(t, forMode: .common)
+        endTimer = t
+    }
+
+    /// The link's time is up: it ends as Stop Sharing ends it.
+    func expire(now: Date = Date()) {
+        guard let ends = state?.expires, ends <= now.addingTimeInterval(1) else { return }
+        Log.info("share", "canvas link ended by itself after \(Int(Self.lifetime / 3600)) h")
+        stop()
+        Toast.shared.show(L("The canvas link ended after 24 hours"), duration: 6)
     }
 
     /// Opens the link for `windows` (nil = the whole canvas); the link of a
@@ -98,7 +134,8 @@ final class CanvasShare {
     func share(_ windows: [CanvasWindowView]?, profile: String) async throws -> URL {
         let before = state
         state = State(id: before?.id ?? NoteShare.newShareID(), profile: profile, all: windows == nil,
-                      windows: windows?.map(\.id) ?? [], edit: before?.profile == profile ? before?.edit : nil)
+                      windows: windows?.map(\.id) ?? [], edit: before?.profile == profile ? before?.edit : nil,
+                      expires: before?.expires ?? Date().addingTimeInterval(Self.lifetime))
         lastLayout = nil
         if !connected {
             connect()
@@ -120,7 +157,7 @@ final class CanvasShare {
         guard let before = state, !before.all else { return }
         noteRevisions = [:]
         state = State(id: before.id, profile: before.profile, all: false, windows: windows.map(\.id),
-                      edit: before.edit?.filter { id in windows.contains { $0.id == id } })
+                      edit: before.edit?.filter { id in windows.contains { $0.id == id } }, expires: before.expires)
         lastLayout = nil
     }
 
@@ -138,7 +175,55 @@ final class CanvasShare {
     /// Note sharing was turned off or on, or Pro ended or began.
     func accessChanged() {
         guard isOn else { return }
-        if NoteShare.shared.isAvailable { if socket == nil { connect() } } else { disconnect() }
+        if isAvailable { if socket == nil { connect() } } else { disconnect() }
+    }
+
+    // MARK: - Settings
+
+    /// Canvas Sharing in Settings (26.12): until it is on, Share Window is grey.
+    /// It shares the Cloudflare key of Note Sharing and nothing else: Note
+    /// Sharing turned off leaves the canvas as it is. A canvas shared before
+    /// the switch came counts as on.
+    static let enabledKey = "canvas.shareEnabled"
+    static var enabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+    /// Share Window can open a link: set up and on. Pro is asked for when it is used.
+    static var isReady: Bool { NoteShare.shared.isSetUp && enabled }
+    var isAvailable: Bool { Self.isReady && Licensing.pro }
+
+    /// Off ends the link that is on: guests lose the canvas at once.
+    func setEnabled(_ on: Bool) {
+        UserDefaults.standard.set(on, forKey: Self.enabledKey)
+        Log.info("share", "canvas sharing turned \(on ? "on" : "off") in Settings")
+        if !on, isOn { stop() } else { accessChanged() }
+        onChange?()
+    }
+
+    /// What guests may do beyond looking, switched in Settings. Typing and
+    /// editing still go window by window from the right-click card; these
+    /// only say whether that card offers them.
+    enum Allow: String, CaseIterable {
+        case type, edit, scroll, pointer
+        var key: String { "canvas.guests.\(rawValue)" }
+        /// A terminal is the whole Mac and a note is read by agents: those
+        /// two start off. Scroll Back too (0.4.524, Kostya 26.12): a guest
+        /// would read the whole history of a window, not only what is on it.
+        var byDefault: Bool { self == .pointer }
+    }
+
+    static func allows(_ a: Allow) -> Bool { UserDefaults.standard.object(forKey: a.key) as? Bool ?? a.byDefault }
+
+    func set(_ a: Allow, _ on: Bool) {
+        UserDefaults.standard.set(on, forKey: a.key)
+        Log.info("share", "guests \(on ? "may" : "may not") \(a.rawValue)")
+        switch a {
+        case .type: if !on { stopTyping() }
+        case .edit: noteRevisions = [:]
+        case .scroll: if !on { looks = [] }
+        case .pointer: lastPointer = nil
+        }
+        lastLayout = nil
+        controller?.refreshGuestTyping()
+        onChange?()
     }
 
     private func drop() {
@@ -221,7 +306,7 @@ final class CanvasShare {
         if let upSince, Date().timeIntervalSince(upSince) >= WorkerLink.heldFor { tries = 0 }
         upSince = nil
         disconnect()
-        guard isOn, NoteShare.shared.isAvailable else { return }
+        guard isOn, isAvailable else { return }
         let wait = WorkerBudget.spend() ? WorkerLink.wait(tries: tries, status: status) : WorkerBudget.untilTomorrow()
         tries += 1
         let t = Timer(timeInterval: wait, repeats: false) { [weak self] _ in MainActor.assumeIsolated { self?.connect() } }
@@ -270,7 +355,7 @@ final class CanvasShare {
                 typed(m, by: guests[i])
                 return
             case "back":
-                guard let window = m["win"] as? String, let y = m["y"] as? Double, abs(y) < 1e7,
+                guard Self.allows(.scroll), let window = m["win"] as? String, let y = m["y"] as? Double, abs(y) < 1e7,
                       shownWindows().contains(where: { $0.id == window }) else { return }
                 let look = Look(guest: id, window: window, y: y, total: m["of"] as? Double)
                 // One question of a guest about a window: the latest.
@@ -300,9 +385,18 @@ final class CanvasShare {
         return Guest(id: id, name: cleanName(m["name"]))
     }
 
+    /// A guest's own name, short and plain (26.12): letters, digits, spaces
+    /// and `.-_'`, 32 at most. It stands in the owner's menus and questions.
     static func cleanName(_ v: Any?) -> String {
-        let s = (v as? String ?? "").components(separatedBy: .controlCharacters).joined(separator: " ")
-        return String(s.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_'"))
+        let s = String(String.UnicodeScalarView((v as? String ?? "").unicodeScalars.map { allowed.contains($0) ? $0 : " " }))
+        return String(s.split(separator: " ").joined(separator: " ").prefix(32)).trimmingCharacters(in: .whitespaces)
+    }
+
+    /// A guest as the owner's menus and questions name them (26.12): the
+    /// name is theirs to choose, so it stands in quotes after "Guest".
+    func label(of g: Guest) -> String {
+        g.name.isEmpty ? name(of: g) : L("Guest “%@”", name(of: g))
     }
 
     // MARK: - What the guests see
@@ -366,7 +460,7 @@ final class CanvasShare {
         let light = (w.contentPane as? TerminalPane)?.isLight ?? (w.contentPane as? RemoteTerminalPane)?.isLight ?? false
         return ["id": w.id, "title": w.title, "x": Int(w.frame.minX.rounded()), "y": Int(w.frame.minY.rounded()),
                 "w": Int(w.frame.width.rounded()), "h": Int(w.frame.height.rounded()), "state": state,
-                "asleep": w.isLocked, "light": light, "back": CanvasViewController.readsBack(w),
+                "asleep": w.isLocked, "light": light, "back": Self.allows(.scroll) && CanvasViewController.readsBack(w),
                 // A terminal's picture is its panel, the rest are pictured with their header.
                 "whole": w.liveTerminal == nil]
     }
@@ -405,7 +499,7 @@ final class CanvasShare {
         guard connected, !guests.isEmpty else { return }
         if now.timeIntervalSince(pointedAt) >= Self.cursorEvery {
             pointedAt = now
-            let p = ownPointer().map { CGPoint(x: $0.x.rounded(), y: $0.y.rounded()) }
+            let p = Self.allows(.pointer) ? ownPointer().map { CGPoint(x: $0.x.rounded(), y: $0.y.rounded()) } : nil
             if p != lastPointer {
                 lastPointer = p
                 var m: [String: Any] = ["t": "hostcursor", "name": NSFullUserName()]

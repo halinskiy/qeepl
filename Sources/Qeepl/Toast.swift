@@ -571,7 +571,7 @@ final class ToastBar: NSView {
         pill?.removeFromSuperview()
         pill = nil
         if let button {
-            let p = ToastPill(title: button.title)
+            let p = ToastPill(title: button.title, ground: kind.fill)
             p.onClick = button.action
             clip.addSubview(p)
             pill = p
@@ -774,7 +774,22 @@ final class ToastPill: BannerControl {
     private let label = NSTextField(labelWithString: "")
     var title: String { label.stringValue }
 
-    init(title: String) {
+    /// The bar's own pale colour the pill stands on.
+    let ground: NSColor?
+
+    /// Under the pointer the pill takes the bar's own colour, darker: the
+    /// grey of the other white pills was as light as a pale bar and melted
+    /// into it (Костя 26.12: «начинает сливаться с фоном»).
+    static func hover(on ground: NSColor) -> NSColor {
+        ground.blended(withFraction: 0.16, of: Palette.shade) ?? LightPill.hover
+    }
+
+    static func press(on ground: NSColor) -> NSColor {
+        ground.blended(withFraction: 0.26, of: Palette.shade) ?? LightPill.press
+    }
+
+    init(title: String, ground: NSColor? = nil) {
+        self.ground = ground
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = true
         layer?.cornerRadius = Self.height / 2
@@ -799,6 +814,13 @@ final class ToastPill: BannerControl {
     /// The banner pill's states; its shadow is kept inside the bar's 12 pt.
     override func restyle() {
         LightPill.restyle(layer, hovered: hovered, pressed: pressed, shadow: .init(opacity: 0.4, radius: 4, y: -2))
+        guard let ground, hovered || pressed else { return }
+        let lit = pressed ? Self.press(on: ground) : Self.hover(on: ground)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.12
+            ctx.allowsImplicitAnimation = true
+            layer?.backgroundColor = lit.cgColor
+        }
     }
 }
 

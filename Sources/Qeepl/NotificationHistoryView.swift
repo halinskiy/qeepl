@@ -35,7 +35,7 @@ final class NotificationHistoryView: NSView {
         scrollView.isHidden = true
         addSubview(scrollView)
         clearButton.title = L("Clear All")
-        clearButton.toolTip = L("Remove every notification from the list")
+        clearButton.setHoverTip(L("Remove every notification from the list"), after: HoverTip.pause)
         clearButton.translatesAutoresizingMaskIntoConstraints = true
         clearButton.onClick = { [weak self] in self?.clearAll() }
         document.addSubview(clearButton)

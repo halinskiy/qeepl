@@ -1167,15 +1167,16 @@ final class NotePane: NSView, NSTextViewDelegate {
             while r.length > 2, let last = ns.substring(with: NSRange(location: NSMaxRange(r) - 1, length: 1)).unicodeScalars.first,
                   ".:!?".unicodeScalars.contains(last) { r.length -= 1 }
             let path = ns.substring(with: r)
-            guard FileManager.default.fileExists(atPath: Self.expandPath(path)) else { return }
+            guard NotePaths.exists(Self.expandPath(path)).exists else { return }
             storage.addAttributes([.notePath: path, .foregroundColor: Self.agentColor], range: r)
         }
     }
 
+    /// A note's words come from agents, the other Mac and guests (26.12): a
+    /// path to a program shows in Finder, as a terminal's links do.
     func openPath(_ path: String, reveal: Bool) {
         let url = URL(fileURLWithPath: Self.expandPath(path))
-        if reveal { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-        else { NSWorkspace.shared.open(url) }
+        if reveal { OpenLink.revealFile(url) } else { OpenLink.file(url) }
     }
 
     // MARK: - Section headings (0.4.99)
@@ -1626,7 +1627,9 @@ final class NotePane: NSView, NSTextViewDelegate {
 
     /// Which field the block is (the task above it) and its speaker turns.
     func fieldRuns(_ block: NSRange) -> (key: String, runs: [FieldRun]) {
-        let ns = textView.string as NSString
+        // The text as it is stored, not a copy: drawing asks this for every
+        // field it draws (26.12, as in `NoteLayoutManager`).
+        let ns: NSString = textView.textStorage?.mutableString ?? (textView.string as NSString)
         var ranges: [NSRange] = []
         ns.enumerateSubstrings(in: block, options: [.byLines, .substringNotRequired]) { _, _, enclosing, _ in
             ranges.append(enclosing)
@@ -1842,7 +1845,7 @@ final class NotePane: NSView, NSTextViewDelegate {
 
     /// Writes the note and the confirmation of `body` (an answer in the field
     /// `key`) to disk, then the shared page if any; the row shows the result.
-    private func confirm(key: String, body: String) {
+    private func confirm(key: String, body: String, push: Bool = true) {
         if let remote {
             // The other Mac owns the note: it writes the confirmation, its
             // reply turns the pending mark into the tick (0.4.125).
@@ -1866,7 +1869,7 @@ final class NotePane: NSView, NSTextViewDelegate {
         restyleKeepingView()
         Log.info("note", "note \(noteID.prefix(8)) answer confirmed (\(body.count) chars)")
         onMetaChange?()
-        if NoteShare.shared.isShared(noteID) { pushAnswer(key: key, body: body) }
+        if push, NoteShare.shared.isShared(noteID) { pushAnswer(key: key, body: body) }
         invalidateNoteDrawing()
     }
 
@@ -1934,9 +1937,9 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// another Mac's note sends it to its owner like any click. False when
     /// the task or the option is gone.
     @discardableResult
-    func chooseForPerson(task: String, number: Int) -> Bool {
+    func chooseForPerson(task: String, number: Int, occurrence: Int = 0) -> Bool {
         let text = textView.string
-        guard number >= 1, let t = NoteText.tasks(in: text).first(where: { $0.text == task }) else { return false }
+        guard number >= 1, let t = Self.task(task, occurrence, in: text) else { return false }
         let ls = NoteMerge.lines(text)
         var offsets: [Int] = []
         var o = 0
@@ -2025,13 +2028,13 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// task's field as typing (so a copy of the other Mac's note passes it to
     /// its owner) and confirmed, as Return in the field does. Nil when done,
     /// else why not.
-    func replyForPerson(task: String, text answer: String) -> String? {
+    func replyForPerson(task: String, text answer: String, guest: Bool = false, occurrence: Int = 0) -> String? {
         // Every line of the answer is a line of the task's field, as Shift+Return makes them in the text.
         let lines = answer.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let body = lines.joined(separator: "\n" + NoteText.emptyField)
         guard !body.isEmpty else { return "empty answer" }
         let text = textView.string
-        guard let t = NoteText.tasks(in: text).first(where: { $0.text == task }) else { return "task not found" }
+        guard let t = Self.task(task, occurrence, in: text) else { return "task not found" }
         let ls = NoteMerge.lines(text)
         var offsets: [Int] = []
         var o = 0
@@ -2049,9 +2052,34 @@ final class NotePane: NSView, NSTextViewDelegate {
             at = end + 1
         }
         guard textView.string != text else { return "the note refused the edit" }
+        if guest {
+            markGuestSent(task: task)
+            return nil
+        }
         if let block = fieldBlock(at: at) { let f = fieldRuns(block); confirm(key: f.key, body: f.runs.last.map { $0.turnBody ?? $0.body } ?? body) }
         Log.info("note", "note \(noteID?.prefix(8) ?? "-") answered from the board")
         return nil
+    }
+
+    /// The task of that text, the first or the nth of that text (a board card, 26.12).
+    static func task(_ text: String, _ occurrence: Int, in note: String) -> NoteText.Task? {
+        let named = NoteText.tasks(in: note).filter { $0.text == text }
+        return named.indices.contains(occurrence) ? named[occurrence] : named.first
+    }
+
+    /// A guest's line came into the field of `task` (the share page, a
+    /// canvas by link): it shows sent, as the page sent it whole, but only
+    /// when what the person wrote above it was sent already. A guest never
+    /// sends the person's draft, and agents never read a guest's line as
+    /// the person's answer (26.12).
+    func markGuestSent(task: String) {
+        guard let t = NoteText.tasks(in: textView.string).first(where: { $0.text == task }) else { return }
+        let key = "task:" + task
+        let body: String?
+        if let remote { body = t.guestSent { remote.isConfirmed(key: key, answer: $0) } }
+        else if let noteID { body = t.guestSent { NoteJournal.shared.isConfirmed(note: noteID, key: key, answer: $0) } }
+        else { body = nil }
+        if let body { confirm(key: key, body: body, push: false) }
     }
 
     /// A click edit (an option picked) that leaves the view and the caret
@@ -2301,10 +2329,11 @@ final class NotePane: NSView, NSTextViewDelegate {
     /// click on its circle in a plain note. The keyboard stays with the
     /// board: in the text under it typing would not be seen. `archived`
     /// tells a done task on the Done tab from a live one with the same words.
-    func closeTaskForPerson(_ task: String, archived: Bool = false) -> Bool {
+    func closeTaskForPerson(_ task: String, archived: Bool = false, occurrence: Int? = nil) -> Bool {
         let text = textView.string
         let named = NoteText.tasks(in: text).filter { $0.text == task }
-        guard let t = named.first(where: { $0.archived == archived }) ?? named.first else { return false }
+        let picked = occurrence.flatMap { named.indices.contains($0) ? named[$0] : nil }
+        guard let t = picked ?? named.first(where: { $0.archived == archived }) ?? named.first else { return false }
         let start = NoteMerge.lines(text).prefix(t.line).reduce(0) { $0 + ($1 as NSString).length + 1 }
         let ls = NoteMerge.lines(text)
         var end = t.line + 1

@@ -25,12 +25,19 @@ final class MemoryWatch {
     /// ...and only if nothing came out of it for this long.
     static let quietFor: TimeInterval = 30 * 60
     /// Processes an idle terminal may hold and still be safe to unload: its
-    /// shell, an agent CLI that resumes, their MCP helpers. Anything else
-    /// (a Unity editor, a server, a long script) keeps the terminal alive.
+    /// shell and an agent CLI that resumes. Anything else (a Unity editor, a
+    /// server, a long script) keeps the terminal alive.
     static let unloadable: Set<String> = [
         "zsh", "-zsh", "bash", "-bash", "sh", "fish", "login",
-        "claude", "codex", "node", "npm", "npx", "uv", "uvx", "bun",
-        "python", "python3", "Python", "qeeplctl", "caffeinate", "ssh", "tmux",
+        "claude", "codex", "qeeplctl", "caffeinate", "ssh", "tmux",
+    ]
+    /// The agents themselves: they resume, so their terminal may sleep.
+    static let agents: Set<String> = ["claude", "codex"]
+    /// Runtimes an agent starts its MCP servers and tools with. Started by
+    /// claude or codex they come back with it; as the terminal's own job
+    /// (`npm run dev`, `python3 train.py`) they are the person's work.
+    static let agentHelpers: Set<String> = [
+        "node", "npm", "npx", "uv", "uvx", "bun", "python", "python3", "Python",
     ]
 
     func start() {
@@ -73,17 +80,47 @@ final class MemoryWatch {
         return table
     }
 
-    /// The footprint of `root` and everything under it, and their names.
-    static func tree(_ root: pid_t, table: [pid_t: Proc], children: [pid_t: [pid_t]]) -> (bytes: UInt64, names: [String]) {
+    /// One process of a terminal's tree, as the idle-lock rule sees it.
+    struct Member: Equatable {
+        let name: String
+        /// claude or codex itself, also when a runtime runs it (`node …/bin/codex`).
+        var agent = false
+        /// Started by an agent, however deep: its MCP servers and tools.
+        var underAgent = false
+    }
+
+    /// The footprint of `root` and everything under it, and who they are.
+    static func tree(_ root: pid_t, table: [pid_t: Proc], children: [pid_t: [pid_t]],
+                     argv: (pid_t) -> [String]? = TerminalPane.processArgv(pid:)) -> (bytes: UInt64, members: [Member]) {
         var bytes: UInt64 = 0
-        var names: [String] = []
-        var stack = [root]
+        var members: [Member] = []
+        var stack: [(pid: pid_t, underAgent: Bool)] = [(root, false)]
         var seen = Set<pid_t>()
-        while let p = stack.popLast(), seen.insert(p).inserted {
-            if let proc = table[p] { bytes += proc.footprint; names.append(proc.name) }
-            stack += children[p] ?? []
+        while let (p, under) = stack.popLast() {
+            guard seen.insert(p).inserted else { continue }
+            var agent = false
+            if let proc = table[p] {
+                bytes += proc.footprint
+                agent = isAgent(proc, argv: argv)
+                members.append(Member(name: proc.name, agent: agent, underAgent: under))
+            }
+            stack += (children[p] ?? []).map { ($0, under || agent) }
         }
-        return (bytes, names)
+        return (bytes, members)
+    }
+
+    /// claude or codex by name, or a runtime whose script is one of them
+    /// (`node /opt/homebrew/bin/claude`, `node …/bin/codex`).
+    static func isAgent(_ proc: Proc, argv: (pid_t) -> [String]?) -> Bool {
+        if agents.contains(proc.name) { return true }
+        guard agentHelpers.contains(proc.name), let args = argv(proc.pid),
+              let script = args.dropFirst().first(where: { !$0.hasPrefix("-") }) else { return false }
+        return agents.contains(((script as NSString).lastPathComponent as NSString).deletingPathExtension)
+    }
+
+    /// Safe to end with its terminal: a shell, an agent, or a runtime the agent started.
+    static func mayUnload(_ m: Member) -> Bool {
+        m.agent || unloadable.contains(m.name) || (agentHelpers.contains(m.name) && m.underAgent)
     }
 
     static func format(_ bytes: UInt64) -> String {
@@ -113,7 +150,7 @@ final class MemoryWatch {
             let table = Self.processTable()
             var children: [pid_t: [pid_t]] = [:]
             for p in table.values { children[p.ppid, default: []].append(p.pid) }
-            var perWindow: [String: (bytes: UInt64, names: [String])] = [:]
+            var perWindow: [String: (bytes: UInt64, members: [Member])] = [:]
             for r in roots { perWindow[r.id] = Self.tree(r.pid, table: table, children: children) }
             let own = table[getpid()]?.footprint ?? 0
             DispatchQueue.main.async {
@@ -124,7 +161,7 @@ final class MemoryWatch {
         }
     }
 
-    private func apply(_ perWindow: [String: (bytes: UInt64, names: [String])], own: UInt64, roots: [Window], log: Bool) {
+    private func apply(_ perWindow: [String: (bytes: UInt64, members: [Member])], own: UInt64, roots: [Window], log: Bool) {
         guard let controller else { return }
         // A mirror's number comes from its own Mac (`memory` event, 0.4.150).
         for w in controller.canvasWindows where !w.isMirror {
@@ -210,14 +247,14 @@ final class MemoryWatch {
 
     /// Terminals untouched for 3 hours, quiet, with nothing but a shell or a
     /// resumable agent in them, lock; JobWatch unloads them 5 minutes later.
-    private func lockIdleTerminals(_ perWindow: [String: (bytes: UInt64, names: [String])]) {
+    private func lockIdleTerminals(_ perWindow: [String: (bytes: UInt64, members: [Member])]) {
         guard let controller else { return }
         let now = Date()
         for w in controller.canvasWindows where w.kind == .terminal && !w.isLocked && !w.isClosing {
             guard let pane = w.contentPane as? TerminalPane, !pane.isFrozen,
-                  controller.activeWindow !== w, !w.isLinked, let names = perWindow[w.id]?.names,
+                  controller.activeWindow !== w, !w.isLinked, let members = perWindow[w.id]?.members,
                   Self.shouldLock(lastUsed: w.lastUsedAt, lastOutput: pane.lastOutputAt,
-                                  working: w.agentState == .working, jobs: pane.agentJobs() + pane.subagents.map(\.description), names: names, now: now)
+                                  working: w.agentState == .working, jobs: pane.agentJobs() + pane.subagents.map(\.description), members: members, now: now)
             else { continue }
             controller.setLocked(w, true)
             Log.info("window", "terminal \(w.id.prefix(8)) locked: unused for \(Int(now.timeIntervalSince(w.lastUsedAt) / 3600)) h")
@@ -226,12 +263,12 @@ final class MemoryWatch {
     }
 
     /// The idle-lock rule: untouched 3 h, quiet 30 min, no agent turn or
-    /// job running, nothing in it but a shell or a resumable agent.
+    /// job running, nothing in it but a shell or a resumable agent and its helpers.
     static func shouldLock(lastUsed: Date, lastOutput: Date, working: Bool, jobs: [String],
-                           names: [String], now: Date = Date()) -> Bool {
+                           members: [Member], now: Date = Date()) -> Bool {
         now.timeIntervalSince(lastUsed) > idleLockAfter
             && now.timeIntervalSince(lastOutput) > quietFor
             && !working && jobs.isEmpty
-            && names.allSatisfy { unloadable.contains($0) }
+            && members.allSatisfy(mayUnload)
     }
 }

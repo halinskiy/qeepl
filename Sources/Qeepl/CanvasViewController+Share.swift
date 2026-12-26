@@ -45,7 +45,7 @@ extension CanvasViewController {
         if !share.isOn { sharePill.forget() }
         if share.isOn {
             let typist = share.connected ? share.typist : nil
-            sharePill.show(typist.map { L("%@ can type", share.name(of: $0)) } ?? Self.shareWords(connected: share.connected, guests: share.guests.count),
+            sharePill.show(typist.map { L("%@ can type", share.label(of: $0)) } ?? Self.shareWords(connected: share.connected, guests: share.guests.count),
                            live: share.connected, stays: typist != nil)
         }
         placeSharePill()
@@ -95,8 +95,9 @@ extension CanvasViewController {
         let picked = w.isSelected && selected.count > 1 ? selected : [w]
         let new = picked.filter { p in !shown.contains { $0 === p } }
         if shown.isEmpty {
-            return [CardItem(title: picked.count > 1 ? L("Share %d Windows", picked.count) : L("Share Window"),
-                             symbol: "square.and.arrow.up") { [weak self] in self?.shareCanvas(picked) }]
+            return [shareItem(picked.count > 1 ? L("Share %d Windows", picked.count) : L("Share Window")) { [weak self] in
+                self?.shareCanvas(picked)
+            }]
         }
         if !new.isEmpty {
             return [CardItem(title: new.count > 1 ? L("Add %d to Share", new.count) : L("Add to Share"),
@@ -111,8 +112,9 @@ extension CanvasViewController {
                                   symbol: "eye.slash") { CanvasShare.shared.keep(rest) }, at: 1)
         }
         if picked.count == 1, w.contentPane is NotePane {
-            let on = share.canEdit(w)
-            items.insert(CardItem(title: on ? L("Stop Guests Editing") : L("Let Guests Edit"), symbol: on ? "pencil.slash" : "pencil") {
+            let on = share.canEdit(w), allowed = CanvasShare.allows(.edit)
+            items.insert(CardItem(title: on ? L("Stop Guests Editing") : L("Let Guests Edit"), symbol: on ? "pencil.slash" : "pencil",
+                                  enabled: on || allowed, tip: on || allowed ? nil : L("Guest editing is off")) {
                 CanvasShare.shared.letEdit(w, !on)
             }, at: 1)
         }
@@ -125,12 +127,19 @@ extension CanvasViewController {
         if CanvasShare.shared.isOn { return sharedCardItems() }
         let selected = canvasWindows.filter { $0.isSelected && !$0.isClosing }
         if selected.count > 1 {
-            return [CardItem(title: L("Share %d Windows", selected.count), symbol: "square.and.arrow.up") { [weak self] in
-                self?.shareCanvas(selected)
-            }]
+            return [shareItem(L("Share %d Windows", selected.count)) { [weak self] in self?.shareCanvas(selected) }]
         }
         guard !canvasWindows.isEmpty else { return [] }
-        return [CardItem(title: L("Share Canvas…"), symbol: "square.and.arrow.up") { [weak self] in self?.shareAllWindowsAction(nil) }]
+        return [shareItem(L("Share Canvas…")) { [weak self] in self?.shareAllWindowsAction(nil) }]
+    }
+
+
+    /// Grey until Canvas Sharing is on in Settings, with the way there under
+    /// the pointer (26.12). On Free it stays a door to Pro, as before.
+    private func shareItem(_ title: String, action: @escaping () -> Void) -> CardItem {
+        let ready = !Licensing.pro || CanvasShare.isReady
+        return CardItem(title: title, symbol: "square.and.arrow.up", enabled: ready,
+                        tip: ready ? nil : L("Canvas Sharing is off"), action: action)
     }
 
     private func sharedCardItems() -> [CardItem] {
@@ -154,8 +163,8 @@ extension CanvasViewController {
 
     private func shareCanvas(_ windows: [CanvasWindowView]?) {
         guard Licensing.pro else { return showSettings(.pro) }
-        guard NoteShare.shared.isAvailable else {
-            showSettings(.sharing) { [weak self] ok in if ok { self?.shareCanvas(windows) } }
+        guard CanvasShare.shared.isAvailable else {
+            showSettings(.canvasSharing) { [weak self] ok in if ok { self?.shareCanvas(windows) } }
             return
         }
         Toast.shared.show(L("Sharing…"), kind: .progress, duration: nil)

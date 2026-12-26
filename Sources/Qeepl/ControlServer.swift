@@ -20,6 +20,18 @@ final class ControlServer {
     }
     private var worldStreams: [UUID: WorldWatchSocket] = [:]
 
+    /// Accepts and reads requests, and never waits for main (26.12): each
+    /// request used to hold a GCD thread in `main.sync`, and while main hung
+    /// they piled up to the pool's limit. Now a request hops to main
+    /// asynchronously and is answered from its completion.
+    private let io = DispatchQueue(label: "qeepl.control", qos: .userInitiated)
+    /// Requests read or waiting for main or for their answer. Past the cap a
+    /// new one is answered `busy` at once instead of queueing behind a hung main.
+    static let maxInFlight = 32
+    private var inFlight = 0  // on io
+    /// The time a client has to send its line.
+    static let readTimeout: TimeInterval = 5
+
     func start() {
         let path = Self.socketPath
         unlink(path)
@@ -47,8 +59,11 @@ final class ControlServer {
             close(listenFD); listenFD = -1; return
         }
 
-        let src = DispatchSource.makeReadSource(fileDescriptor: listenFD, queue: .global(qos: .userInitiated))
-        src.setEventHandler { [weak self] in self?.acceptOne() }
+        let fd = listenFD
+        let src = DispatchSource.makeReadSource(fileDescriptor: fd, queue: io)
+        src.setEventHandler { [weak self] in self?.acceptOne(fd) }
+        // The descriptor is closed only once the source let go of it.
+        src.setCancelHandler { close(fd) }
         source = src
         src.resume()
     }
@@ -58,17 +73,128 @@ final class ControlServer {
         for stream in worldStreams.values { stream.close() }
         worldStreams.removeAll()
         worldBuilder.reset()
-        source?.cancel()
+        if let source { source.cancel() } else if listenFD >= 0 { close(listenFD) }
         source = nil
-        if listenFD >= 0 { close(listenFD); listenFD = -1 }
+        listenFD = -1
         unlink(Self.socketPath)
     }
 
-    private func acceptOne() {
-        let conn = accept(listenFD, nil, nil)
+    /// On `io`.
+    private func acceptOne(_ listening: Int32) {
+        let conn = accept(listening, nil, nil)
         guard conn >= 0 else { return }
+        var one: Int32 = 1
+        _ = setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        // The answer may take a while to write (a big note); a client that
+        // stops reading is let go after 5 s.
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        guard inFlight < Self.maxInFlight else {
+            Self.write(["ok": false, "error": "busy: Qeepl has \(Self.maxInFlight) requests waiting; try again in a moment"], to: conn)
+            close(conn)
+            return
+        }
+        inFlight += 1
+        read(conn)
+    }
+
+    /// One request or its end, on `io`.
+    private func finished(_ conn: Int32, closing: Bool = true) {
+        if closing { close(conn) }
+        inFlight -= 1
+    }
+
+    /// Reads the request line without blocking `io`: a client that connects
+    /// and never sends a newline is let go after `readTimeout`.
+    private func read(_ conn: Int32) {
+        let flags = fcntl(conn, F_GETFL)
+        _ = fcntl(conn, F_SETFL, flags | O_NONBLOCK)
+        let reader = DispatchSource.makeReadSource(fileDescriptor: conn, queue: io)
+        var buffer = Data()
+        var line: Data?
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        reader.setEventHandler {
+            // Room for a whole note (`NoteSize.limit`, 1 MB since 0.4.160) in
+            // one note-set, escaped, with room to spare.
+            while buffer.count < 4 * NoteSize.limit {
+                let n = Darwin.read(conn, &chunk, chunk.count)
+                if n < 0, errno == EINTR { continue }
+                if n < 0, errno == EAGAIN || errno == EWOULDBLOCK { return }
+                if n <= 0 { break }
+                buffer.append(contentsOf: chunk[0..<n])
+                if let end = buffer.firstIndex(of: 0x0A) {
+                    line = buffer.prefix(upTo: end)
+                    break
+                }
+            }
+            reader.cancel()
+        }
+        // Past here the source no longer holds the descriptor.
+        reader.setCancelHandler { [weak self] in
+            guard let self else { close(conn); return }
+            _ = fcntl(conn, F_SETFL, flags)
+            guard let line else { return self.finished(conn) }
+            self.dispatch(line, from: conn)
+        }
+        reader.resume()
+        io.asyncAfter(deadline: .now() + Self.readTimeout) { [weak reader] in
+            if let reader, !reader.isCancelled { reader.cancel() }
+        }
+    }
+
+    /// A whole request line, on `io`: to main, answered from its completion.
+    private func dispatch(_ line: Data, from conn: Int32) {
+        guard var json = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+            Self.write(["ok": false, "error": "bad request"], to: conn)
+            return finished(conn)
+        }
+        // Who is asking (0.4.99): the caller's process chain, so a note
+        // knows which agent terminal wrote it. Old qeeplctl builds still
+        // running inside agents send nothing themselves.
+        json["_peer_pids"] = Self.peerAncestry(conn).map { Int($0) }
+        let request = json
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { Self.write(["ok": false, "error": "not ready"], to: conn); close(conn); return }
+            MainActor.assumeIsolated { self.serve(request, conn: conn) }
+        }
+    }
+
+    /// On main.
+    @MainActor
+    private func serve(_ request: [String: Any], conn: Int32) {
+        let cmd = request["cmd"] as? String
+        if cmd == "world-watch", controller != nil {
+            let stream = WorldWatchSocket(fd: conn)
+            let id = worldWatch.subscribe { [weak stream] in stream?.enqueue($0) }
+            stream.onClose = { [weak self] in
+                self?.worldWatch.unsubscribe(id)
+                self?.worldStreams.removeValue(forKey: id)
+                if self?.worldWatch.isRunning == false { self?.worldBuilder.reset() }
+            }
+            worldStreams[id] = stream
+            stream.start()
+            // The stream owns the descriptor now; it is not a request in flight.
+            io.async { [weak self] in self?.finished(conn, closing: false) }
+            return
+        }
+        if cmd == "world-watch-status" {
+            return answer(["ok": true, "subscribers": worldWatch.subscriberCount,
+                           "running": worldWatch.isRunning, "snapshotCount": worldWatch.snapshotCount,
+                           "sequence": worldWatch.sequence], conn: conn)
+        }
+        guard let controller else { return answer(["ok": false, "error": "not ready"], conn: conn) }
+        controller.handleControl(request) { [weak self] result in
+            guard let self else { Self.write(result, to: conn); close(conn); return }
+            self.answer(result, conn: conn)
+        }
+    }
+
+    /// Writes the answer off main (a note can be a megabyte of JSON) and ends the request.
+    private func answer(_ response: [String: Any], conn: Int32) {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.serve(conn: conn)
+            Self.write(response, to: conn)
+            guard let self else { close(conn); return }
+            self.io.async { self.finished(conn) }
         }
     }
 
@@ -92,74 +218,16 @@ final class ControlServer {
         return info.kp_eproc.e_ppid
     }
 
-    private func serve(conn: Int32) {
-        var ownsConnection = true
-        defer { if ownsConnection { close(conn) } }
-        // A client that connects and never sends a newline must not park a
-        // GCD worker thread in read() forever: a few stuck callers would
-        // starve the global pool (~64 threads) for the whole app.
-        var one: Int32 = 1
-        _ = setsockopt(conn, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var tv = timeval(tv_sec: 5, tv_usec: 0)
-        _ = setsockopt(conn, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        _ = setsockopt(conn, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-        var buffer = Data()
-        var chunk = [UInt8](repeating: 0, count: 8192)
-        // Room for a whole note (`NoteSize.limit`, 1 MB since 0.4.160) in
-        // one note-set, escaped, with room to spare.
-        while buffer.count < 4 * NoteSize.limit {
-            let n = read(conn, &chunk, chunk.count)
-            if n <= 0 { break }
-            buffer.append(contentsOf: chunk[0..<n])
-            if chunk[0..<n].contains(0x0A) { break }
-        }
-        guard let lineEnd = buffer.firstIndex(of: 0x0A) else { return }
-        let line = buffer.prefix(upTo: lineEnd)
-
-        var response: [String: Any] = ["ok": false, "error": "bad request"]
-        if var json = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] {
-            // Who is asking (0.4.99): the caller's process chain, so a note
-            // knows which agent terminal wrote it. Old qeeplctl builds still
-            // running inside agents send nothing themselves.
-            json["_peer_pids"] = Self.peerAncestry(conn).map { Int($0) }
-            if json["cmd"] as? String == "world-watch" {
-                DispatchQueue.main.sync { [weak self] in
-                    guard let self, self.controller != nil else { return }
-                    let stream = WorldWatchSocket(fd: conn)
-                    let id = worldWatch.subscribe { [weak stream] in stream?.enqueue($0) }
-                    stream.onClose = { [weak self] in
-                        self?.worldWatch.unsubscribe(id)
-                        self?.worldStreams.removeValue(forKey: id)
-                        if self?.worldWatch.isRunning == false { self?.worldBuilder.reset() }
-                    }
-                    worldStreams[id] = stream
-                    stream.start()
-                    ownsConnection = false
-                }
-                if !ownsConnection { return }
-            }
-            var result: [String: Any] = [:]
-            DispatchQueue.main.sync { [weak self] in
-                if json["cmd"] as? String == "world-watch-status", let self {
-                    result = ["ok": true, "subscribers": worldWatch.subscriberCount,
-                              "running": worldWatch.isRunning, "snapshotCount": worldWatch.snapshotCount,
-                              "sequence": worldWatch.sequence]
-                } else {
-                    result = self?.controller?.handleControl(json) ?? ["ok": false, "error": "not ready"]
-                }
-            }
-            response = result
-        }
-
-        if var out = try? JSONSerialization.data(withJSONObject: response) {
-            out.append(0x0A)
-            out.withUnsafeBytes { raw in
-                var offset = 0
-                while offset < raw.count {
-                    let n = write(conn, raw.baseAddress!.advanced(by: offset), raw.count - offset)
-                    if n <= 0 { break }
-                    offset += n
-                }
+    static func write(_ response: [String: Any], to conn: Int32) {
+        guard var out = try? JSONSerialization.data(withJSONObject: response) else { return }
+        out.append(0x0A)
+        out.withUnsafeBytes { raw in
+            var offset = 0
+            while offset < raw.count {
+                let n = Darwin.write(conn, raw.baseAddress!.advanced(by: offset), raw.count - offset)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { break }
+                offset += n
             }
         }
     }

@@ -105,7 +105,23 @@ final class NoteJournal {
 
     /// The note's text as it is now: new tasks get their date of birth,
     /// changed ones a new update time. Called whenever the text is written.
-    func trackTasks(_ id: String, _ text: String, now: Date = Date()) {
+    /// While the person types (a keystroke under 2 s ago) a parse at most
+    /// every 2 s and one after it, for every caller (26.12: each state sent
+    /// to the other Mac parsed the whole note, eight times a second).
+    /// `exact`: the times of this very write (an agent's task update, Return).
+    func trackTasks(_ id: String, _ text: String, now: Date = Date(), exact: Bool = false) {
+        if !exact, let typed = typedAt[id], (0..<Self.typingTrackGap).contains(now.timeIntervalSince(typed)),
+           now.timeIntervalSince(trackedAt[id] ?? .distantPast) < Self.typingTrackGap {
+            trackLater[id] = text
+            scheduleTrackLater()
+            return
+        }
+        trackNow(id, text, now: now)
+    }
+
+    private func trackNow(_ id: String, _ text: String, now: Date) {
+        trackedAt[id] = now
+        trackLater[id] = nil
         var known = times[id] ?? seedTimes(id)
         let fallback = times[id] == nil
             ? ((try? FileManager.default.attributesOfItem(atPath: textURL(id).path))?[.modificationDate] as? Date ?? now)
@@ -114,6 +130,13 @@ final class NoteJournal {
         countSpins(id, tasks, now: now)
         let current = Set(tasks.map(\.text))
         let gone = known.filter { !current.contains($0.key) }
+        // A task deleted while it spun leaves no section to go back to (26.12).
+        loadSpinOrigins()
+        if let origins = spinOrigins[id], origins.keys.contains(where: { !current.contains($0) }) {
+            let kept = origins.filter { current.contains($0.key) }
+            spinOrigins[id] = kept.isEmpty ? nil : kept
+            if let data = try? JSONEncoder().encode(spinOrigins) { try? data.write(to: spinOriginsURL, options: .atomic) }
+        }
         var next: [String: TaskTimes] = [:]
         for t in tasks {
             let sig = Self.signature(t)
@@ -142,6 +165,7 @@ final class NoteJournal {
         known = next
         guard times[id] != known else { return }
         times[id] = known
+        timesChanged.insert(id)
         timesTimer?.invalidate()
         timesTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in self?.saveTimes() }
     }
@@ -259,6 +283,49 @@ final class NoteJournal {
         }
     }
 
+    // MARK: - Lines a guest wrote (26.12)
+
+    /// Per note, plain lines a guest of the canvas link wrote. A task keeps
+    /// its guest's mark in its field; a plain line has none, so `note-get`
+    /// names these for the agents (`guestLines`). Only lines still in the
+    /// note are kept.
+    private var guestLines: [String: [String]] = [:]
+    private var guestLinesLoaded = false
+    private var guestLinesURL: URL { directory.appendingPathComponent("guest-lines.json") }
+    static let guestLinesLimit = 200
+
+    func markGuestLines(note id: String, _ lines: [String], text: String) {
+        loadGuestLines()
+        let present = Set(NoteMerge.lines(text))
+        var kept = (guestLines[id] ?? []).filter(present.contains)
+        // A blank line is nobody's: it would name every blank line of the note.
+        for l in lines where present.contains(l) && !kept.contains(l) && !l.trimmingCharacters(in: .whitespaces).isEmpty { kept.append(l) }
+        guestLines[id] = kept.isEmpty ? nil : Array(kept.suffix(Self.guestLinesLimit))
+        saveGuestLines()
+    }
+
+    /// The lines of `text` a guest wrote, top to bottom, each once.
+    func guestLines(note id: String, in text: String) -> [String] {
+        loadGuestLines()
+        guard let marked = guestLines[id], !marked.isEmpty else { return [] }
+        let mine = Set(marked)
+        var seen = Set<String>()
+        return NoteMerge.lines(text).filter { mine.contains($0) && seen.insert($0).inserted }
+    }
+
+    private func loadGuestLines() {
+        guard !guestLinesLoaded else { return }
+        guestLinesLoaded = true
+        if let data = try? Data(contentsOf: guestLinesURL),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            guestLines = decoded
+        }
+    }
+
+    private func saveGuestLines() {
+        if let data = try? JSONEncoder().encode(guestLines) { try? data.write(to: guestLinesURL, options: .atomic) }
+    }
+
     // MARK: - Confirmed answers (0.4.105)
 
     /// Per note, field key -> the answers the person confirmed there with
@@ -268,6 +335,11 @@ final class NoteJournal {
     /// Field key -> confirmed answers of the note, for its mirror (0.4.125).
     func confirmedAnswers(note id: String) -> [String: [String]] { confirmed[id] ?? [:] }
 
+    /// Fields of one note with answers kept, past which those of tasks no
+    /// longer in it go (26.12): every task ever answered kept its list, and
+    /// the file, written whole on every Return, only grew.
+    static let confirmedFieldsLimit = 400
+
     func isConfirmed(note id: String, key: String, answer: String) -> Bool {
         !answer.isEmpty && (confirmed[id]?[key]?.contains(answer) ?? false)
     }
@@ -276,7 +348,7 @@ final class NoteJournal {
     /// on disk when this returns; it throws when either write failed.
     func confirm(note id: String, key: String, body: String, text: String) throws {
         pendingText[id] = nil
-        trackTasks(id, text)
+        trackTasks(id, text, exact: true)
         try Data(text.utf8).write(to: textURL(id), options: .atomic)
         var next = confirmed
         var list = next[id]?[key] ?? []
@@ -284,6 +356,10 @@ final class NoteJournal {
         list.append(body)
         if list.count > 30 { list.removeFirst(list.count - 30) }
         next[id, default: [:]][key] = list
+        if let fields = next[id], fields.count > Self.confirmedFieldsLimit {
+            let live = Set(NoteText.tasks(in: text).map { "task:" + $0.text })
+            next[id] = fields.filter { $0.key == key || live.contains($0.key) }
+        }
         try JSONEncoder().encode(next).write(to: confirmedURL, options: .atomic)
         confirmed = next
     }
@@ -295,7 +371,7 @@ final class NoteJournal {
     /// Called on every change of a note's text; lands on disk within 0.25 s.
     func textChanged(_ id: String, _ text: String, source: String = "user") {
         pendingText[id] = text
-        if source != "user" { agentEdited.insert(id) }
+        if source != "user" { agentEdited.insert(id) } else { typedAt[id] = Date() }
         if textTimer == nil {
             textTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: false) { [weak self] _ in
                 self?.flushText()
@@ -315,9 +391,7 @@ final class NoteJournal {
             // person's typing at most every 2 s and once after it (0.4.212:
             // four parses a second were a tenth of the main thread).
             if agentEdited.remove(id) != nil || now.timeIntervalSince(trackedAt[id] ?? .distantPast) >= Self.typingTrackGap {
-                trackTasks(id, text)
-                trackedAt[id] = now
-                trackLater[id] = nil
+                trackNow(id, text, now: now)
             } else {
                 trackLater[id] = text
                 scheduleTrackLater()
@@ -329,21 +403,31 @@ final class NoteJournal {
 
     static let typingTrackGap: TimeInterval = 2
     private var agentEdited = Set<String>()
+    private var typedAt: [String: Date] = [:]
     private var trackedAt: [String: Date] = [:]
     private var trackLater: [String: String] = [:]
     private var trackTimer: Timer?
+    private var timesChanged = Set<String>()
+    /// Task times changed by a parse that waited for typing to pause: the
+    /// other Mac's copy is told (`NoteSync`).
+    var onTimesChanged: ((String) -> Void)?
 
     private func scheduleTrackLater() {
         guard trackTimer == nil else { return }
         trackTimer = Timer.scheduledTimer(withTimeInterval: Self.typingTrackGap, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.trackTimer = nil
-            let later = self.trackLater
-            self.trackLater = [:]
-            for (id, text) in later {
-                self.trackTasks(id, text)
-                self.trackedAt[id] = Date()
-            }
+            self?.trackTimer = nil
+            self?.trackPending()
+        }
+    }
+
+    /// The parses that waited for typing to pause, now (the timer, quitting).
+    func trackPending(now: Date = Date()) {
+        let later = trackLater
+        trackLater = [:]
+        for (id, text) in later {
+            timesChanged.remove(id)
+            trackNow(id, text, now: now)
+            if timesChanged.remove(id) != nil { onTimesChanged?(id) }
         }
     }
 
@@ -490,8 +574,48 @@ final class NoteJournal {
         try? data.write(to: basesURL, options: .atomic)
     }
 
+    /// A profile copied under fresh window ids (26.12): each note's text,
+    /// history, task times, estimates, confirmed answers, spinner sections,
+    /// guests' lines and merge bases go to its fresh id too, the bases under the fresh ids
+    /// of their writers. What only the old ids had stays theirs.
+    func copy(ids: [String: String]) {
+        flushText()
+        loadEstimates()
+        loadSpinOrigins()
+        loadGuestLines()
+        let fm = FileManager.default
+        func remap<V>(_ store: inout [String: V]) -> Bool {
+            var changed = false
+            for (old, new) in ids { if let v = store[old] { store[new] = v; changed = true } }
+            return changed
+        }
+        for (old, new) in ids {
+            for (from, to) in [(textURL(old), textURL(new)), (historyURL(old), historyURL(new))]
+            where fm.fileExists(atPath: from.path) {
+                try? fm.removeItem(at: to)
+                do { try fm.copyItem(at: from, to: to) } catch {
+                    Log.error("note", "journal \(old.prefix(8)) not copied for the new profile: \(error.localizedDescription)")
+                }
+            }
+            if let writers = bases[old] {
+                bases[new] = Dictionary(writers.map { (ids[$0.key] ?? $0.key, $0.value) }, uniquingKeysWith: { a, _ in a })
+            }
+        }
+        if remap(&times) { saveTimes() }
+        if remap(&estimates) { saveEstimates() }
+        if remap(&confirmed), let data = try? JSONEncoder().encode(confirmed) { try? data.write(to: confirmedURL, options: .atomic) }
+        if remap(&spinOrigins), let data = try? JSONEncoder().encode(spinOrigins) { try? data.write(to: spinOriginsURL, options: .atomic) }
+        if remap(&guestLines) { saveGuestLines() }
+        saveBases()
+    }
+
     func flushAll() {
         flushText()
+        // Quitting: a parse that waited for typing to pause is done now,
+        // or the last changes' times were lost (26.12).
+        trackTimer?.invalidate()
+        trackTimer = nil
+        trackPending()
         saveBases()
         saveTimes()
         stopSpinClocks()

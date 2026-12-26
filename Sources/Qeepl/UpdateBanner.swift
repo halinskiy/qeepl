@@ -61,7 +61,7 @@ final class UpdateBanner {
 
         if let title = buttonTitle {
             action.title = title
-            action.toolTip = text
+            action.setHoverTip(text, after: HoverTip.pause)
             action.isHidden = false
             close.isHidden = false
             status.isHidden = true
@@ -259,7 +259,7 @@ final class BannerCloseButton: BannerControl {
             heightAnchor.constraint(equalToConstant: UpdateBanner.height),
         ])
         setAccessibilityLabel(L("Close"))
-        toolTip = L("Close")
+        setHoverTip(L("Close"), after: HoverTip.pause)
         restyle()
     }
 

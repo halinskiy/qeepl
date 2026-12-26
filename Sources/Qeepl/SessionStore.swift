@@ -40,6 +40,29 @@ struct SessionData: Codable {
     var links: [[String]]? = nil
 }
 
+extension SessionData {
+    /// The same canvas under fresh window ids, and the map old id -> fresh
+    /// id. Links keep the pairs whose both ends are in the copy, and those of
+    /// a window here with one of the other Mac (`mirror-…`, as `snapshot`
+    /// keeps them): the profile left lost those docks (26.12 re-review).
+    func withFreshIDs(_ fresh: () -> String = { UUID().uuidString }) -> (data: SessionData, ids: [String: String]) {
+        var ids: [String: String] = [:]
+        var copy = self
+        for i in copy.windows.indices {
+            let id = ids[copy.windows[i].id] ?? fresh()
+            ids[copy.windows[i].id] = id
+            copy.windows[i].id = id
+        }
+        let pairs = (links ?? []).compactMap { pair -> [String]? in
+            guard pair.contains(where: { ids[$0] != nil }) else { return nil }
+            let mapped = pair.compactMap { ids[$0] ?? ($0.hasPrefix("mirror-") ? $0 : nil) }
+            return mapped.count == 2 && pair.count == 2 ? mapped : nil
+        }
+        copy.links = pairs.isEmpty ? nil : pairs
+        return (copy, ids)
+    }
+}
+
 struct ProfileInfo: Codable, Equatable {
     var id: String
     var name: String
@@ -134,8 +157,65 @@ final class SessionStore {
 
     func load() -> SessionData? {
         Self.writeQueue.sync {} // a write still on its way lands first
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? JSONDecoder().decode(SessionData.self, from: data)
+        let read = Self.read(fileURL)
+        keepPrev = read.keepPrev
+        return read.data
+    }
+
+    /// The previous copy is not replaced until a profile loaded well: a
+    /// broken file that stayed in place would otherwise push the last good
+    /// copy out with the next save.
+    private var keepPrev = false
+
+    /// A profile file, or its previous copy when it is broken (26.12: a
+    /// broken file came up as an empty canvas, and two saves later the
+    /// previous copy was that empty canvas too). The broken file is moved
+    /// aside as `<name>.corrupt-<yyyyMMdd-HHmmss>`, never deleted.
+    static func read(_ url: URL, now: Date = Date()) -> (data: SessionData?, keepPrev: Bool) {
+        let fm = FileManager.default
+        let prev = url.appendingPathExtension("prev")
+        func decode(_ u: URL) throws -> SessionData { try JSONDecoder().decode(SessionData.self, from: Data(contentsOf: u)) }
+        guard fm.fileExists(atPath: url.path) else {
+            // Only a recovery leaves a previous copy without its file (Qeepl
+            // stopped before the first save after it): that copy is the canvas.
+            guard fm.fileExists(atPath: prev.path) else { return (nil, false) }
+            guard let data = try? decode(prev) else { _ = moveAside(prev, now: now); return (nil, false) }
+            Log.info("session", "\(url.lastPathComponent) missing: its previous copy loaded")
+            return (data, false)
+        }
+        do {
+            return (try decode(url), false)
+        } catch {
+            Log.error("session", "\(url.lastPathComponent) could not be read: \(error.localizedDescription)")
+        }
+        let asideOK = moveAside(url, now: now)
+        if fm.fileExists(atPath: prev.path) {
+            do {
+                let data = try decode(prev)
+                Log.info("session", "\(url.lastPathComponent): its previous copy loaded instead")
+                return (data, !asideOK)
+            } catch {
+                Log.error("session", "\(prev.lastPathComponent) could not be read either: \(error.localizedDescription)")
+                _ = moveAside(prev, now: now)
+            }
+        }
+        return (nil, !asideOK)
+    }
+
+    /// Renames a broken file out of the way; false when it stayed.
+    private static func moveAside(_ url: URL, now: Date) -> Bool {
+        let stamp = DateFormatter()
+        stamp.locale = Locale(identifier: "en_US_POSIX")
+        stamp.dateFormat = "yyyyMMdd-HHmmss"
+        let aside = URL(fileURLWithPath: url.path + ".corrupt-" + stamp.string(from: now))
+        do {
+            try FileManager.default.moveItem(at: url, to: aside)
+            Log.info("session", "broken \(url.lastPathComponent) kept as \(aside.lastPathComponent)")
+            return true
+        } catch {
+            Log.error("session", "could not move broken \(url.lastPathComponent) aside: \(error.localizedDescription)")
+            return false
+        }
     }
 
     private var debounceStartedAt: Date?
@@ -176,40 +256,90 @@ final class SessionStore {
         saveTimer = nil
         pendingProvider = nil
         persistVerifiedCodexBindings(data, home: codexHome)
-        let url = fileURL
-        if wait { Self.writeQueue.sync { Self.write(data, to: url) } }
-        else { Self.writeQueue.async { Self.write(data, to: url) } }
+        let url = fileURL, rotate = !keepPrev
+        if wait { Self.writeQueue.sync { Self.write(data, to: url, rotatingPrev: rotate) } }
+        else { Self.writeQueue.async { Self.write(data, to: url, rotatingPrev: rotate) } }
         guard !PtyKeeper.underTests else { return }
         let profiles = Self.directory
         Self.writeQueue.async { ConversationKeeper.keepIfDue(profiles: profiles) }
     }
 
-    private static func write(_ data: SessionData, to fileURL: URL) {
+    static func write(_ data: SessionData, to fileURL: URL, rotatingPrev: Bool = true) {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let encoded = try? encoder.encode(data) else { return }
+        let encoded: Data
+        do { encoded = try encoder.encode(data) } catch {
+            return Log.error("session", "\(fileURL.lastPathComponent) not saved: \(error.localizedDescription)")
+        }
         // Keep the previous version next to the file: a one-step undo for
         // anything that mangles the canvas (notes live only here).
         let fm = FileManager.default
-        if fm.fileExists(atPath: fileURL.path) {
+        if rotatingPrev, fm.fileExists(atPath: fileURL.path) {
             let prev = fileURL.appendingPathExtension("prev")
             try? fm.removeItem(at: prev)
-            try? fm.copyItem(at: fileURL, to: prev)
+            do { try fm.copyItem(at: fileURL, to: prev) } catch {
+                Log.error("session", "\(prev.lastPathComponent) not kept: \(error.localizedDescription)")
+            }
         }
-        try? encoded.write(to: fileURL, options: .atomic)
+        do { try encoded.write(to: fileURL, options: .atomic) } catch {
+            Log.error("session", "\(fileURL.lastPathComponent) not saved: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Profiles
 
     /// Duplicates the current canvas into a new profile and makes it active.
+    @discardableResult
     func createProfile(named name: String, snapshot: SessionData) -> ProfileInfo {
-        save(snapshot) // the profile being left keeps its latest state
+        createProfileCopy(named: name, snapshot: snapshot).profile
+    }
+
+    /// The live canvas goes on as the new profile with its window ids; the
+    /// profile being left keeps its copy under fresh ids (26.12: both shared
+    /// them, and a note's journal, a terminal's scrollback and its Codex
+    /// binding in one profile were the other's too, and deleting one took
+    /// the other's scrollback). Scrollback and Codex bindings are copied
+    /// here; `ids` (old id -> fresh id) is for what the caller keeps per window.
+    func createProfileCopy(named name: String, snapshot: SessionData) -> (profile: ProfileInfo, ids: [String: String]) {
+        let left = snapshot.withFreshIDs()
+        let bindings = loadCodexBindings()
+        writeCodexBindings(Dictionary(bindings.compactMap { k, v in left.ids[k].map { ($0, v) } }, uniquingKeysWith: { a, _ in a }))
+        save(left.data) // the profile being left keeps its latest state
+        copyScrollbacks(left.ids)
         let p = ProfileInfo(id: UUID().uuidString, name: name)
         meta.profiles.append(p)
         meta.active = p.id
         saveMeta()
+        writeCodexBindings(bindings)
+        keepPrev = false
         save(snapshot) // and the new one starts as an exact copy
-        return p
+        return (p, left.ids)
+    }
+
+    /// Each window's scrollback under its fresh id too; after the saves
+    /// already on their way (same serial queue).
+    func copyScrollbacks(_ ids: [String: String]) {
+        let pairs = ids.map { (from: Self.scrollbackURL(for: $0.key), to: Self.scrollbackURL(for: $0.value)) }
+        Self.scrollbackQueue.async {
+            let fm = FileManager.default
+            for pair in pairs where fm.fileExists(atPath: pair.from.path) {
+                try? fm.removeItem(at: pair.to)
+                do { try fm.copyItem(at: pair.from, to: pair.to) } catch {
+                    Log.error("session", "scrollback not copied for the new profile: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// Window ids saved in the other profiles: their scrollback is not ours to delete.
+    private func windowIDsOfOtherProfiles() -> Set<String> {
+        var ids = Set<String>()
+        for p in meta.profiles where p.id != meta.active {
+            guard let data = try? Data(contentsOf: Self.profileURL(p.id)),
+                  let saved = try? JSONDecoder().decode(SessionData.self, from: data) else { continue }
+            ids.formUnion(saved.windows.map(\.id))
+        }
+        return ids
     }
 
     /// Saves the current canvas into the active profile, then activates the
@@ -239,13 +369,19 @@ final class SessionStore {
         Self.writeQueue.sync {} // a write on its way would bring the file back
         // The profile's scrollback files go with it, or every deleted
         // profile leaves 256 KB per window behind forever.
+        // Only the windows no other profile has (profiles copied before
+        // 26.12 share window ids).
         if let data = load() {
-            for w in data.windows { deleteScrollback(for: w.id) }
+            let others = windowIDsOfOtherProfiles()
+            for w in data.windows where !others.contains(w.id) { deleteScrollback(for: w.id) }
         }
         try? FileManager.default.removeItem(at: fileURL)
         try? FileManager.default.removeItem(at: fileURL.appendingPathExtension("prev"))
         try? FileManager.default.removeItem(at: codexBindingsURL)
-        meta.profiles.removeAll { $0.id == meta.active }
+        // Read before the mutation: `meta` read inside the closure that
+        // mutates it was an exclusivity trap (Delete Profile crashed).
+        let deleted = meta.active
+        meta.profiles.removeAll { $0.id == deleted }
         meta.active = id
         saveMeta()
         return true
@@ -358,10 +494,21 @@ extension SessionStore {
         Self.directory.appendingPathComponent("profile-\(activeProfileID)-codex-bindings.json")
     }
 
-    private func loadCodexBindings() -> [String: String] {
+    fileprivate func loadCodexBindings() -> [String: String] {
         guard let data = try? Data(contentsOf: codexBindingsURL),
               let saved = try? JSONDecoder().decode(CodexBindings.self, from: data), saved.version == 1 else { return [:] }
         return saved.bindings
+    }
+
+    fileprivate func writeCodexBindings(_ bindings: [String: String]) {
+        guard !bindings.isEmpty || FileManager.default.fileExists(atPath: codexBindingsURL.path) else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try encoder.encode(CodexBindings(bindings: bindings)).write(to: codexBindingsURL, options: .atomic)
+        } catch {
+            Log.error("session", "cannot save verified Codex bindings: \(error.localizedDescription)")
+        }
     }
 
     private func persistVerifiedCodexBindings(_ data: SessionData, home: URL) {
@@ -431,14 +578,8 @@ extension SessionStore {
             return cached.value
         }
         var result: Bool?
-        if let walker = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil,
-                                                       options: [.skipsHiddenFiles]) {
-            for case let url as URL in walker where url.pathExtension == "jsonl" {
-                if url.deletingPathExtension().lastPathComponent.lowercased().hasSuffix(id) {
-                    result = codexTranscriptEligibility(url, id: id)
-                    break
-                }
-            }
+        if let url = CodexSessionIndex.shared.file(id: id, in: dir) {
+            result = codexTranscriptEligibility(url, id: id)
         }
         codexEligibilityCache[key] = (Date(), result)
         return result
@@ -473,4 +614,84 @@ extension SessionStore {
         return nil
     }
 
+}
+
+/// Codex conversations by id, from one walk of `~/.codex/sessions`. A walk
+/// for every unknown id, every 30 s, ran on main with the saves (26.12): the
+/// first lookup walks once; a later miss looks only in the folders of the
+/// last days (`YYYY/MM/DD`, where a new conversation lands) and walks the
+/// rest again off main.
+final class CodexSessionIndex: @unchecked Sendable {
+    static let shared = CodexSessionIndex()
+    /// A miss walks again at most this often.
+    static let rewalkAfter: TimeInterval = 10
+
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "qeepl.codex-index", qos: .utility)
+    private var files: [String: [String: URL]] = [:]
+    private var walkedAt: [String: Date] = [:]
+    private var walking = Set<String>()
+    /// Walks done, for tests.
+    private(set) var walks = 0
+
+    /// The rollout file of conversation `id` (a lowercased UUID) under `dir`.
+    func file(id: String, in dir: URL, now: Date = Date()) -> URL? {
+        let key = dir.path
+        lock.lock()
+        if let known = files[key] {
+            if let hit = known[id] { lock.unlock(); return hit }
+            let again = !walking.contains(key)
+                && now.timeIntervalSince(walkedAt[key] ?? .distantPast) > Self.rewalkAfter
+            if again { walking.insert(key) }
+            lock.unlock()
+            if again { queue.async { self.walk(dir) } }
+            guard let recent = Self.recentFile(id: id, in: dir, now: now) else { return nil }
+            lock.lock()
+            files[key]?[id] = recent
+            lock.unlock()
+            return recent
+        }
+        lock.unlock()
+        walk(dir)
+        lock.lock()
+        defer { lock.unlock() }
+        return files[key]?[id]
+    }
+
+    /// The day folders of yesterday, today and tomorrow (time zones).
+    private static func recentFile(id: String, in dir: URL, now: Date) -> URL? {
+        let calendar = Calendar(identifier: .gregorian)
+        for shift in [0, -1, 1] {
+            guard let day = calendar.date(byAdding: .day, value: shift, to: now) else { continue }
+            let c = calendar.dateComponents([.year, .month, .day], from: day)
+            guard let y = c.year, let m = c.month, let d = c.day else { continue }
+            let folder = dir.appendingPathComponent(String(format: "%04d/%02d/%02d", y, m, d))
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+            if let name = names.first(where: { $0.hasSuffix(".jsonl") && $0.lowercased().hasSuffix(id + ".jsonl") }) {
+                return folder.appendingPathComponent(name)
+            }
+        }
+        return nil
+    }
+
+    /// Tests: the walks asked for have ended.
+    func settle() { queue.sync {} }
+
+    private func walk(_ dir: URL) {
+        var found: [String: URL] = [:]
+        if let walker = FileManager.default.enumerator(at: dir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            for case let url as URL in walker where url.pathExtension == "jsonl" {
+                // rollout-<time>-<id>.jsonl
+                let name = url.deletingPathExtension().lastPathComponent.lowercased()
+                guard name.count >= 36 else { continue }
+                found[String(name.suffix(36))] = url
+            }
+        }
+        lock.lock()
+        files[dir.path] = found
+        walkedAt[dir.path] = Date()
+        walking.remove(dir.path)
+        walks += 1
+        lock.unlock()
+    }
 }

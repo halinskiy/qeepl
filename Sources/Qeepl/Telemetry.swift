@@ -13,7 +13,9 @@ import AppKit
 /// Privacy: this NEVER captures screen contents, recognised text, window
 /// titles, clipboard, file paths or keystrokes. Only diagnostic signal:
 /// counts, durations, success/failure, permission state, hardware/OS,
-/// backtraces and app bundle identifiers.
+/// backtraces and app bundle identifiers. Error texts and crash reports go
+/// through `Redact.forTelemetry` first (26.12): `Log.error` lines carried
+/// `/Users/<name>` paths and the Mac's name.
 public final class Telemetry {
     public static let shared = Telemetry()
     private init() {}
@@ -126,6 +128,7 @@ public final class Telemetry {
     /// counted (`ErrorThrottle`, 0.4.157).
     public func error(_ location: String, _ message: String, _ extra: [String: Any] = [:]) {
         q.async {
+            let location = Redact.forTelemetry(location), message = Redact.forTelemetry(message)
             guard self.throttle.admit(location, message) else {
                 self.counters["errors_repeated", default: [:]][String(location.prefix(40)), default: 0] += 1
                 self.scheduleFlush()
@@ -229,10 +232,13 @@ public final class Telemetry {
             defer { try? fh.close() }
             let size = (try? fh.seekToEnd()) ?? 0
             // Offline for weeks must not grow the queue forever: past the cap
-            // the oldest half is dropped (diagnostics, not records).
-            if size > 5_242_880, let raw = try? String(contentsOf: url, encoding: .utf8) {
+            // it is cut to half, the oldest routine events first, errors and
+            // crashes last; how many went is sent with the counters (26.12).
+            if size > Self.queueCap, let raw = try? String(contentsOf: url, encoding: .utf8) {
                 let lines = raw.split(separator: "\n", omittingEmptySubsequences: true)
-                let kept = lines.suffix(lines.count / 2).joined(separator: "\n") + "\n"
+                let cut = Self.trimmed(lines, toBytes: Self.queueCap / 2)
+                if cut.dropped > 0 { counters["telemetry_queue", default: [:]]["dropped", default: 0] += cut.dropped }
+                let kept = cut.kept.isEmpty ? "" : cut.kept.joined(separator: "\n") + "\n"
                 try? kept.write(to: url, atomically: true, encoding: .utf8)
                 if let fresh = try? FileHandle(forWritingTo: url) {
                     defer { try? fresh.close() }
@@ -246,6 +252,28 @@ public final class Telemetry {
             try? line.write(to: url)
         }
         scheduleFlush()
+    }
+
+    static let queueCap = 5_242_880
+
+    /// The queue cut to `bytes`: the oldest events go first, but routine ones
+    /// (counters, heartbeats, tracks) before errors and crashes. The order of
+    /// what stays is kept.
+    static func trimmed(_ lines: [Substring], toBytes bytes: Int) -> (kept: [Substring], dropped: Int) {
+        var total = lines.reduce(0) { $0 + $1.utf8.count + 1 }
+        guard total > bytes else { return (lines, 0) }
+        func important(_ line: Substring) -> Bool {
+            line.contains("\"type\":\"error\"") || line.contains("\"type\":\"crash\"")
+        }
+        var drop = Set<Int>()
+        for pass in [false, true] {
+            for (i, line) in lines.enumerated() where total > bytes && !drop.contains(i) && important(line) == pass {
+                drop.insert(i)
+                total -= line.utf8.count + 1
+            }
+        }
+        let kept = lines.enumerated().filter { !drop.contains($0.offset) }.map(\.element)
+        return (kept, drop.count)
     }
 
     private func emitCounters() {
@@ -296,6 +324,7 @@ public final class Telemetry {
         req.httpBody = payload
 
         let sentCount = batch.count
+        let sent = Set(batch)
         let more = allLines.count > sentCount
         sending = true
         let task = URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
@@ -304,7 +333,7 @@ public final class Telemetry {
                 self.q.async {
                     self.sending = false
                     if self.flushAgain { self.flushAgain = false; self.scheduleFlush(after: 2) }
-                    self.dropSentLines(sentCount)
+                    self.dropSentLines(sent)
                     self.flushDelay = 30
                     // A backlog (after being offline) drains in quick steps
                     // instead of one batch per window.
@@ -325,11 +354,13 @@ public final class Telemetry {
         task.resume()
     }
 
-    private func dropSentLines(_ n: Int) {
+    /// The lines that went, by their text: the queue may have been cut while
+    /// they were on their way, and dropping the first n then took unsent ones.
+    private func dropSentLines(_ sent: Set<String>) {
         guard let url = queueURL,
               let raw = try? String(contentsOf: url, encoding: .utf8) else { return }
         let lines = raw.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
-        let remaining = Array(lines.dropFirst(n))
+        let remaining = lines.filter { !sent.contains($0) }
         if remaining.isEmpty {
             try? FileManager.default.removeItem(at: url)
         } else {
@@ -429,13 +460,13 @@ public final class Telemetry {
             if let first = parts.first, let d = first.data(using: .utf8),
                var ev = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
                 var data = (ev["data"] as? [String: Any]) ?? [:]
-                data["report"] = parts.count > 1 ? String(parts[1]) : ""
+                data["report"] = parts.count > 1 ? Redact.forTelemetry(String(parts[1])) : ""
                 ev["data"] = data
                 ev["type"] = "crash"
                 append(ev)
             } else {
                 var ev = envelope(type: "crash")
-                ev["data"] = ["report": content]
+                ev["data"] = ["report": Redact.forTelemetry(content)]
                 append(ev)
             }
         }

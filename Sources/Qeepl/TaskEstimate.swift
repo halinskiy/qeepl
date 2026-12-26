@@ -42,11 +42,37 @@ struct TaskEstimate: Codable, Equatable {
         (self.from, self.to, self.spent, self.since) = (from, to, spent, since)
     }
 
+    /// Numbers from the other Mac pass through the same bounds as what an
+    /// agent says (26.12: a `to` of 1e19 trapped in `Int()` when the bar was
+    /// drawn): minutes 0…a week, seconds spent up to a year, a real time.
     init?(wire v: [Double]) {
-        guard v.count >= 2, v[0] >= 0, v[1] > 0 else { return nil }
-        self.init(from: v[0], to: v[1], spent: v.count > 2 ? max(0, v[2]) : 0,
-                  since: v.count > 3 && v[3] > 0 ? Date(timeIntervalSince1970: v[3]) : nil)
-        if v.count > 5, v[4] >= 0, v[5] > 0 { (firstFrom, firstTo) = (v[4], v[5]) }
+        guard v.count >= 2, Self.validMinutes(v[0], v[1]) else { return nil }
+        self.init(from: v[0], to: v[1], spent: v.count > 2 ? Self.validSeconds(v[2]) : 0,
+                  since: v.count > 3 ? Self.validTime(v[3]) : nil)
+        if v.count > 5, Self.validMinutes(v[4], v[5]) { (firstFrom, firstTo) = (v[4], v[5]) }
+    }
+
+    static let maxMinutes = 7.0 * 24 * 60
+    static let maxSeconds = 366.0 * 24 * 3600
+
+    /// A from–to in minutes: finite, 0…a week, the top above zero.
+    static func validMinutes(_ from: Double, _ to: Double) -> Bool {
+        from.isFinite && to.isFinite && from >= 0 && to > 0 && from <= maxMinutes && to <= maxMinutes
+    }
+
+    /// Seconds spent: finite, 0…a year (anything else counts as none).
+    static func validSeconds(_ s: Double) -> Double { s.isFinite ? min(max(0, s), maxSeconds) : 0 }
+
+    /// A moment since 1970, nil unless finite and before 2100.
+    static func validTime(_ t: Double) -> Date? {
+        t.isFinite && t > 0 && t < 4_102_444_800 ? Date(timeIntervalSince1970: t) : nil
+    }
+
+    /// A whole number for the words: never traps, whatever a file or the
+    /// other Mac held.
+    static func whole(_ x: Double) -> Int {
+        guard x.isFinite else { return 0 }
+        return Int(exactly: x.rounded(.towardZero)) ?? (x > 0 ? 999_999_999_999 : -999_999_999_999)
     }
 
     // MARK: - What the agent says
@@ -79,7 +105,7 @@ struct TaskEstimate: Codable, Equatable {
 
     private static func checked(_ a: Double, _ b: Double) -> (from: Double, to: Double)? {
         let (lo, hi) = (min(a, b), max(a, b))
-        guard lo >= 0, hi > 0, hi <= 7 * 24 * 60, lo.isFinite, hi.isFinite else { return nil }
+        guard validMinutes(lo, hi) else { return nil }
         return (lo, hi)
     }
 
@@ -102,7 +128,7 @@ struct TaskEstimate: Codable, Equatable {
 
     /// "7 мин", "1 ч 20 мин", "7 min", "1 h 20 min".
     static func duration(_ seconds: TimeInterval, russian: Bool) -> String {
-        let total = Int((seconds / 60).rounded(.down))
+        let total = whole((seconds / 60).rounded(.down))
         let (h, m) = (total / 60, total % 60)
         let mn = russian ? "мин" : "min", hr = russian ? "ч" : "h"
         if h == 0 { return "\(m) \(mn)" }
@@ -113,7 +139,7 @@ struct TaskEstimate: Codable, Equatable {
     static func range(from: Double, to: Double, russian: Bool) -> String {
         func hours(_ m: Double) -> String {
             let h = m / 60
-            let s = h == h.rounded() ? String(Int(h)) : String(format: "%.1f", h)
+            let s = h == h.rounded() ? String(whole(h)) : String(format: "%.1f", h)
             return russian ? s.replacingOccurrences(of: ".", with: ",") : s
         }
         let inHours = from >= 60 && to >= 120 && (from / 30).rounded() == from / 30 && (to / 30).rounded() == to / 30
@@ -122,7 +148,7 @@ struct TaskEstimate: Codable, Equatable {
             return from == to ? "\(hours(to)) \(unit)" : "\(hours(from))–\(hours(to)) \(unit)"
         }
         let unit = russian ? "мин" : "min"
-        let a = Int(from.rounded()), b = Int(to.rounded())
+        let a = whole(from.rounded()), b = whole(to.rounded())
         return a == b ? "\(b) \(unit)" : "\(a)–\(b) \(unit)"
     }
 

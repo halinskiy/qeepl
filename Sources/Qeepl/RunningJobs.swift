@@ -183,7 +183,7 @@ final class JobPillView: NSView {
         layer?.shadowOpacity = 0.35
         layer?.shadowRadius = 4
         layer?.shadowOffset = CGSize(width: 0, height: -2)
-        toolTip = L("Click to copy")
+        setHoverTip(L("Click to copy"), after: HoverTip.pause)
         showsHandCursor()
     }
 

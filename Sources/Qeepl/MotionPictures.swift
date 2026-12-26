@@ -47,12 +47,25 @@ extension CanvasWindowView {
         return p.at > pictureStaleAt && p.size == bounds.size && p.scale >= scale * 0.7
     }
 
+    /// The picture may stand in for the window now: fresh at this scale; or,
+    /// zoomed out far (`far`), any picture of its size sharp enough, however
+    /// old, a working note's too: the words are too small to tell, and the
+    /// live window is back the moment the camera rests (24.12: zoomed out far,
+    /// some working window was always at the edge without a picture and every
+    /// frame of the pinch drew all the windows again).
+    func motionPictureUsable(scale: CGFloat, far: Bool) -> Bool {
+        if motionPictureFresh(scale: scale) { return true }
+        guard far, let p = motionPicture else { return false }
+        return p.size == bounds.size && p.scale >= scale * 0.7
+    }
+
     /// The capture queue and capture itself must agree: an animated or
     /// keyboard-owning window cannot keep starving the next static window.
-    var canMakeMotionPicture: Bool {
+    /// Zoomed out far an animated note is drawn too (`far`), now and then.
+    func canMakeMotionPicture(far: Bool = false) -> Bool {
         motionStill == nil && panStill == nil && !isClosing && !isParked
             && bounds.width > 0 && bounds.height > 0 && !holdsKeyboard
-            && (contentPane as? NotePane)?.hasMotionAnimation != true
+            && (far || (contentPane as? NotePane)?.hasMotionAnimation != true)
     }
 
     /// Draws the picture (the canvas rests): the frame's inside, put back
@@ -63,8 +76,8 @@ extension CanvasWindowView {
     /// went darker while the camera moved (01.12, 0.4.316, Kostya's screens:
     /// 50 against 54).
     @discardableResult
-    func makeMotionPicture(scale: CGFloat) -> Bool {
-        guard canMakeMotionPicture else { return false }
+    func makeMotionPicture(scale: CGFloat, far: Bool = false) -> Bool {
+        guard canMakeMotionPicture(far: far) else { return false }
         // Nothing is hidden for the drawing: a hidden view loses the keyboard
         // (01.12, 0.4.312: the terminal typed in lost it every second, keys
         // went nowhere with the system's beep). What stays live (a Metal
@@ -149,9 +162,9 @@ extension CanvasWindowView {
     }
 
     /// Why the camera moves past this window live (for the `[zoom]` log).
-    func whyNoMotionPicture(scale: CGFloat) -> String {
+    func whyNoMotionPicture(scale: CGFloat, far: Bool = false) -> String {
         if holdsKeyboard { return "keyboard" }
-        if (contentPane as? NotePane)?.hasMotionAnimation == true { return "animating" }
+        if !far, (contentPane as? NotePane)?.hasMotionAnimation == true { return "animating" }
         if isParked { return "parked" }
         guard let p = motionPicture else { return "no picture" }
         if p.size != bounds.size { return "picture of another size" }
@@ -169,9 +182,9 @@ extension CanvasWindowView {
     /// The picture in the frame and over it, the CPU-drawn views hidden (the
     /// camera moves). Never in the window that holds the keyboard: hiding the
     /// view that has it hands the keyboard to nobody.
-    func showMotionPicture() {
+    func showMotionPicture(far: Bool = false) {
         guard motionStill == nil, let p = motionPicture, !holdsKeyboard,
-              motionPictureFresh(scale:p.scale) else { return }
+              motionPictureUsable(scale: p.scale, far: far) else { return }
         let box = chrome
         let still = PanStillView(frame: box.bounds)
         still.autoresizingMask = [.width, .height]
@@ -208,6 +221,13 @@ extension CanvasWindowView {
         motionHid = hid
     }
 
+    /// Its owner hid `view` while the picture stands in for the window: the
+    /// picture's end must not show it again (26.12: a simple view that went
+    /// away during a pan came back with the live views for a tick).
+    func keepHiddenAfterMotion(_ view: NSView) {
+        motionHid.removeAll { $0 === view }
+    }
+
     func dropMotionPicture() {
         guard let still = motionStill else { return }
         motionStill = nil
@@ -231,7 +251,20 @@ extension CanvasViewController {
 
     /// The scale pictures are drawn at for the zoom now: the screen's pixels,
     /// as sharp as the live window, never more than at actual size.
-    var motionScale: CGFloat { max(0.5, (view.window?.backingScaleFactor ?? 2) * min(1, scrollView.magnification)) }
+    var motionScale: CGFloat { motionScale(at: scrollView.magnification) }
+
+    /// The scale a picture needs to look sharp at `zoom`. A zoom out through
+    /// the lens needs less than AppKit's zoom: a picture drawn closer is
+    /// only sharper (24.12: it was judged at AppKit's zoom, "picture at 1.0x").
+    func motionScale(at zoom: CGFloat) -> CGFloat { max(0.5, (view.window?.backingScaleFactor ?? 2) * min(1, zoom)) }
+
+    /// Zoomed out this far, a window's words are too small to read.
+    static let farZoom: CGFloat = 0.5
+    /// Zoomed out far, a picture of a window that keeps changing (an animated
+    /// note) is drawn again after this long, so it is never much behind.
+    static let farPictureAge: TimeInterval = 5
+    /// The camera the person sees is zoomed out far (`farZoom`).
+    var motionFar: Bool { seenZoom <= Self.farZoom }
 
     /// Every move of the camera (AppKit's or the lens's): pictures on, and
     /// the live views back a quarter second after the last move.
@@ -251,24 +284,31 @@ extension CanvasViewController {
         w.dropMotionPicture()
     }
 
-    /// The camera moves: windows with a fresh picture show it.
-    func motionStarted() {
+    /// The camera moves: windows with a fresh picture show it; zoomed out far
+    /// (or zooming there, `zoom`), any picture that may stand in.
+    func motionStarted(zoom: CGFloat? = nil, force: Bool = false) {
         let stallMark = StallWatch.begin("motion-start"); defer { StallWatch.end(stallMark) }
         guard Self.motionPicturesEnabled, !isPersonDragging else { return }
+        // While the Mac keeps up the camera moves the live windows (24.12).
+        guard force || cameraStepOnPictures(zoom == nil ? .pan : .zoom) else { return }
         motionDropWork?.cancel()
         motionDropWork = nil
         motionActive = true
         motionDropQueue.removeAll()
         // Every move: windows that came into reach since show theirs too.
         let reach = motionReach
-        let scale = motionScale
+        // Never sharper than AppKit's own zoom asks: closer than that only the
+        // lens zooms, over what AppKit drew.
+        let at = zoom ?? seenZoom
+        let scale = motionScale(at: min(at, scrollView.magnification))
+        let far = at <= Self.farZoom
         // The window typed in stays live: hiding any of its views could take
         // the keyboard from it.
         let typing = (view.window?.firstResponder as? NSView)?.enclosingCanvasWindow
         var shown = 0
         for w in canvasWindows where w.motionStill == nil && !w.isParked && !w.isClosing && w !== typing
-            && w.frame.intersects(reach) && w.motionPictureFresh(scale: scale) {
-            w.showMotionPicture()
+            && w.frame.intersects(reach) && w.motionPictureUsable(scale: scale, far: far) {
+            w.showMotionPicture(far: far)
             shown += 1
         }
         if Self.traceMotion, shown > 0 {
@@ -311,11 +351,21 @@ extension CanvasViewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60) { [weak self] in self?.dropNextMotionPictures() }
     }
 
-    func motionPictureCandidates(scale: CGFloat, now: Date) -> [CanvasWindowView] {
+    func motionPictureCandidates(scale: CGFloat, now: Date, far: Bool = false) -> [CanvasWindowView] {
         let reach = motionReach
-        return canvasWindows.filter {
-            $0.canMakeMotionPicture && $0.frame.intersects(reach)
-                && !$0.motionPictureFresh(scale:scale) && now.timeIntervalSince($0.pictureStaleAt) > 0.3
+        return canvasWindows.filter { w in
+            guard w.canMakeMotionPicture(far: far), w.frame.intersects(reach) else { return false }
+            let old = w.motionPicture.map { now.timeIntervalSince($0.at) > Self.farPictureAge } ?? true
+            if (w.contentPane as? NotePane)?.hasMotionAnimation == true {
+                // Its spinner and bars move on their own, it is never fresh:
+                // drawn only zoomed out far, where it may stand in, and again
+                // once its picture is some seconds behind.
+                return far && (old || !w.motionPictureUsable(scale: scale, far: true))
+            }
+            if w.motionPictureFresh(scale: scale) { return false }
+            // Zoomed out far a window that never stops changing is drawn
+            // again too, once its picture is some seconds behind.
+            return now.timeIntervalSince(w.pictureStaleAt) > 0.3 || (far && old)
         }
     }
 
@@ -330,7 +380,8 @@ extension CanvasViewController {
         let seen = scrollView.contentView.bounds
         let middle = NSPoint(x: seen.midX, y: seen.midY)
         let now = Date()
-        let due = motionPictureCandidates(scale:scale,now:now)
+        let far = scrollView.magnification <= Self.farZoom
+        let due = motionPictureCandidates(scale: scale, now: now, far: far)
         // All pictures stay under `motionMemory`, the farthest go first. A
         // picture far from the screen is kept while there is room: thrown away
         // at once (till 23.12), every zoom out drew all the windows again,
@@ -349,7 +400,7 @@ extension CanvasViewController {
             }
         }
         guard let w = due.min(by: { hypot($0.frame.midX - middle.x, $0.frame.midY - middle.y) < hypot($1.frame.midX - middle.x, $1.frame.midY - middle.y) }) else { return }
-        RestWork.run { w.makeMotionPicture(scale: scale) }
+        RestWork.run { w.makeMotionPicture(scale: scale, far: far) }
     }
 
     func startMotionPictures() {

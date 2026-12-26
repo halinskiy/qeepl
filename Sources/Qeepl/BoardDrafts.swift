@@ -29,6 +29,17 @@ final class BoardDrafts {
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { _ in MainActor.assumeIsolated { self.flush() } }
     }
 
+    /// A profile copied under fresh window ids (26.12): unsent answers go
+    /// with each note's copy too.
+    func copy(ids: [String: String]) {
+        var changed = false
+        for (old, new) in ids { if let d = notes[old] { notes[new] = d; changed = true } }
+        guard changed else { return }
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { _ in MainActor.assumeIsolated { self.flush() } }
+        flush()
+    }
+
     func flush() {
         guard timer != nil else { return }
         timer?.invalidate()

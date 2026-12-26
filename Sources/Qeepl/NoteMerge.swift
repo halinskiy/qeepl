@@ -299,8 +299,8 @@ enum NoteMerge {
     static func mergeWithoutBase(ours: String, theirs: String) -> Result {
         if ours == theirs { return Result(text: ours, keptLines: 0, conflicts: 0) }
         let o = lines(ours), t = lines(theirs)
-        let tSet = Set(t)
-        let tOnly = t.filter { !Set(o).contains($0) }
+        let tSet = Set(t), oSet = Set(o)
+        let tOnly = t.filter { !oSet.contains($0) }
         var synthetic: [String] = []
         for line in o {
             let mine = !tSet.contains(line) && !isBlank(line)
@@ -572,7 +572,7 @@ enum NoteText {
     /// Puts `new` lines into the field under the task at `taskLine`: in place
     /// of an empty field, else after what is there but above the empty line
     /// left for the person's answer.
-    private static func insertIntoField(_ ls: inout [String], taskLine: Int, _ new: [String]) {
+    static func insertIntoField(_ ls: inout [String], taskLine: Int, _ new: [String]) {
         let start = taskLine + 1
         var end = start
         while end < ls.count, isComment(ls[end]) { end += 1 }
@@ -588,6 +588,11 @@ enum NoteText {
     struct Entry {
         var agent: Bool
         var text: String
+        /// A guest's line from the share page (26.12), in `talk` only.
+        var guest = false
+        /// A person's words in `talk`: the bodies whose confirmation means
+        /// they were sent (their turn up to them, and on over guests' lines).
+        var sentAs: [String] = []
     }
 
     struct Task {
@@ -610,6 +615,73 @@ enum NoteText {
         var archived = false
         /// Inside a collapsible section like `::: Отложено` (0.4.132): its title.
         var fold: String?
+        /// The field as agents read it (26.12): a guest's line from the share
+        /// page apart from the person's words, never taken for them.
+        var talk: [Entry] = []
+        /// The person's words when the field ends with their turn (guests'
+        /// lines left out), with the bodies that mean they were sent.
+        var reply: Entry?
+        /// The last turn when a guest's line ends it: the whole turn, and the
+        /// bodies of what the person wrote above that line.
+        var guestTail: (above: [String], body: String)?
+
+        /// The turn to show sent after a guest's line came in, or nil: only
+        /// when what the person wrote above it was sent already, so a guest
+        /// never sends the person's draft (26.12).
+        func guestSent(_ isConfirmed: (String) -> Bool) -> String? {
+            guard let g = guestTail, g.above.contains(where: { $0.isEmpty || isConfirmed($0) }) else { return nil }
+            return g.body
+        }
+    }
+
+    /// A field as agents read it (26.12): `> Name (web): …` lines are a
+    /// guest's from the share page, never the person's, whatever they say.
+    static func agentView(_ field: [String]) -> (talk: [Entry], reply: Entry?, guestTail: (above: [String], body: String)?) {
+        var talk: [Entry] = []
+        var reply: Entry?
+        var tail: (above: [String], body: String)?
+        for r in runs(field) {
+            let run = Array(field[r.range])
+            reply = nil
+            tail = nil
+            if r.agent {
+                let body = fieldBody(run)
+                if !body.isEmpty { talk.append(Entry(agent: true, text: body)) }
+                continue
+            }
+            var person: [String] = []
+            var last: Entry?
+            var i = 0
+            while i < run.count {
+                if isGuestLine(run[i]) {
+                    talk.append(Entry(agent: false, text: fieldBody([run[i]]), guest: true))
+                    i += 1
+                    continue
+                }
+                var j = i
+                while j < run.count, !isGuestLine(run[j]) { j += 1 }
+                person += run[i..<j]
+                let text = fieldBody(Array(run[i..<j]))
+                if !text.isEmpty {
+                    // Return sends the whole turn: these words and the lines above.
+                    var e = j
+                    var sent = [fieldBody(Array(run[0..<e]))]
+                    while e < run.count, isGuestLine(run[e]) || isEmptyComment(run[e]) {
+                        e += 1
+                        sent.append(fieldBody(Array(run[0..<e])))
+                    }
+                    last = Entry(agent: false, text: text, sentAs: sent)
+                    talk.append(last!)
+                }
+                i = j
+            }
+            reply = last.map { Entry(agent: false, text: fieldBody(person), sentAs: $0.sentAs) }
+            let k = run.lastIndex { !isGuestLine($0) && !isEmptyComment($0) }.map { $0 + 1 } ?? 0
+            if run[k...].contains(where: isGuestLine) {
+                tail = ((k..<run.count).map { fieldBody(Array(run[0..<$0])) }, fieldBody(run))
+            }
+        }
+        return (talk, reply, tail)
     }
 
     // MARK: Archive (0.4.102)
@@ -859,11 +931,13 @@ enum NoteText {
                 let field = Array(ls[(i + 1)..<j])
                 let thread = runs(field).map { Entry(agent: $0.agent, text: fieldBody(Array(field[$0.range]))) }
                     .filter { !$0.text.isEmpty }
-                let mine = field.filter { !isAgentComment($0) }
+                // A guest's line from the share page is not the person's comment (26.12).
+                let mine = field.filter { !isAgentComment($0) && !isGuestLine($0) }
                 var task = Task(number: out.count + 1, line: i, box: b, text: key,
                                 comment: fieldBody(mine), thread: thread,
                                 section: archived || fold != nil ? nil : section, archived: archived)
                 task.fold = fold
+                (task.talk, task.reply, task.guestTail) = agentView(field)
                 // The last group of options and the person's answer after it.
                 if let lastOption = field.lastIndex(where: isOptionLine) {
                     var first = lastOption
@@ -872,7 +946,9 @@ enum NoteText {
                     task.recommended = field[first...lastOption].first(where: isRecommendedOption).map(optionText)
                     // The person's turn after the agent's (its words after
                     // the options in the same turn are skipped, 0.4.135).
+                    // A guest's words never pick an option for the person (26.12).
                     let after = field[(lastOption + 1)...].drop(while: isAgentComment).prefix { !isAgentComment($0) }
+                        .filter { !isGuestLine($0) }
                     task.chosen = chosenOption(task.options, answer: fieldBody(Array(after)))
                     task.answered = !fieldBody(Array(after)).isEmpty
                 }
@@ -1025,12 +1101,31 @@ enum NoteText {
         answer.range(of: #"^[^\n]{1,80} \(web\): "#, options: .regularExpression) != nil
     }
 
-    /// A comment from the share page as note lines: "> Name (web): text".
+    /// A line a guest wrote on the share page (26.12): `> Name (web): …`.
+    static func isGuestLine(_ line: String) -> Bool {
+        isComment(line) && !isAgentComment(line) && isWebComment(commentBody(line))
+    }
+
+    /// A comment from the share page as one note line: "> Name (web): text".
+    /// One line whatever the guest typed (26.12): a second line read as the
+    /// person's own words.
     static func webCommentLines(name: String, text: String) -> [String] {
-        let body = text.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-        guard let first = body.first else { return [] }
-        let who = name.trimmingCharacters(in: .whitespaces).isEmpty ? "Guest" : name
-        return ["> \(who) (web): \(first)"] + body.dropFirst().map { "> " + $0 }
+        let body = oneLine(text)
+        guard !body.isEmpty else { return [] }
+        return ["> \(guestName(name)) (web): \(body)"]
+    }
+
+    /// A guest's name in a note: one line, 60 characters at most.
+    static func guestName(_ name: String) -> String {
+        let n = String(oneLine(name).prefix(60)).trimmingCharacters(in: .whitespaces)
+        return n.isEmpty ? "Guest" : n
+    }
+
+    /// Every line break (U+2028 and the like too) a space, no control characters.
+    static func oneLine(_ s: String) -> String {
+        s.components(separatedBy: .newlines)
+            .map { String($0.unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) }).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }.joined(separator: " ")
     }
 
     /// Edits one task line (its wording or its box) and can add a line to its

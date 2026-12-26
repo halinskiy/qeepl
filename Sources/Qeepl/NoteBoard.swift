@@ -36,6 +36,9 @@ struct NoteBoardModel: Equatable {
     }
 
     struct Row: Equatable {
+        /// The card's own: the task's text, and for a second task of the
+        /// same text that text and its number (26.12: two of one text
+        /// shared one card and one answer).
         var key: String
         var state: State
         /// The person is the one to move: a poll without an answer, a
@@ -49,8 +52,15 @@ struct NoteBoardModel: Equatable {
         var estimate: TaskEstimate?
         /// The message the poll's options follow; -1 before every message.
         var pollAfter = -1
+        /// The task's text, and which of the tasks of that text it is.
+        var task = ""
+        var occurrence = 0
 
         var livePoll: Bool { !options.isEmpty && !answered }
+
+        static func key(_ text: String, occurrence: Int) -> String {
+            occurrence == 0 ? text : text + "\u{1F}\(occurrence + 1)"
+        }
     }
 
     /// A collapsible section of the note other than Later (`::: Ideas`):
@@ -90,7 +100,10 @@ struct NoteBoardModel: Equatable {
             NotesBlock(title: ls[b.label].trimmingCharacters(in: CharacterSet(charactersIn: "% ")),
                        lines: ls[b.content].filter { !NoteMerge.isBlank($0) })
         }.filter { !$0.title.isEmpty || !$0.lines.isEmpty }
+        var seen: [String: Int] = [:]
         for t in NoteText.tasks(in: text) {
+            let occurrence = seen[t.text, default: 0]
+            seen[t.text] = occurrence + 1
             var messages: [Message] = []
             var pollAfter = -1
             for e in t.thread {
@@ -109,10 +122,12 @@ struct NoteBoardModel: Equatable {
             default: state = .open
             }
             if !t.archived, let f = t.fold, isLater(f), state == .open { state = .later }
-            var row = Row(key: t.text, state: state, waits: false, messages: messages, options: t.options,
+            var row = Row(key: Row.key(t.text, occurrence: occurrence), state: state, waits: false, messages: messages, options: t.options,
                           recommended: t.recommended, chosen: t.chosen, answered: t.answered,
                           estimate: state == .working ? estimate(t.text) : nil)
             row.pollAfter = pollAfter
+            row.task = t.text
+            row.occurrence = occurrence
             row.waits = waits(row)
             if t.archived {
                 m.done.append(row)
@@ -319,12 +334,13 @@ final class NoteBoardView: NSView {
     /// The cross of a task: the task goes with its conversation. ⌘Z or Undo
     /// in the toast brings it back, and the note's history has it. A failed
     /// task is closed, any other deleted: the words say which.
-    private func close(_ key: String, failed: Bool) {
+    private func close(_ r: NoteBoardModel.Row, failed: Bool) {
         guard let pane else { return }
+        let key = r.key
         pane.enclosingCanvasWindow?.pressedInside()
         closingTask = key
         defer { closingTask = nil }
-        guard pane.closeTaskForPerson(key, archived: tab == .done) else {
+        guard pane.closeTaskForPerson(r.task, occurrence: r.occurrence) else {
             Toast.shared.show(failed ? L("Couldn't close the task") : L("Couldn't delete the task"), kind: .error, duration: 4)
             return
         }
@@ -845,7 +861,7 @@ final class NoteBoardView: NSView {
 
     private func card(_ r: NoteBoardModel.Row, width: CGFloat, look: BoardLook) -> BoardCard {
         let open = openKey == r.key
-        let doneAt = tab == .done ? pane?.noteID.flatMap { NoteJournal.shared.doneAt(note: $0, key: r.key) } : nil
+        let doneAt = tab == .done ? pane?.noteID.flatMap { NoteJournal.shared.doneAt(note: $0, key: r.task) } : nil
         let card = BoardCard(row: r, width: width, look: look, open: open, flat: tab == .done, doneAt: doneAt)
         card.onToggle = { [weak self] in
             guard let self else { return }
@@ -853,7 +869,7 @@ final class NoteBoardView: NSView {
             self.toggle(to: self.openKey == r.key ? nil : r.key)
             if self.openKey == r.key, let f = self.findReply(r.key) { self.focusOpened(f) }
         }
-        card.onClose = { [weak self] in self?.close(r.key, failed: r.state == .failed) }
+        card.onClose = { [weak self] in self?.close(r, failed: r.state == .failed) }
         if open {
             let field = reply.flatMap { $0.taskKey == r.key ? $0 : nil } ?? BoardReplyField(taskKey: r.key, draft: drafts[r.key] ?? "")
             reply = field
@@ -870,7 +886,7 @@ final class NoteBoardView: NSView {
             thread.onDraft = { [weak self] in self?.keepDraft($0, of: r.key) }
             thread.onSend = { [weak self] words in
                 guard let self, let pane = self.pane else { return false }
-                if let trouble = pane.replyForPerson(task: r.key, text: words) {
+                if let trouble = pane.replyForPerson(task: r.task, text: words, occurrence: r.occurrence) {
                     Toast.shared.show(L("Couldn't send the answer: %@", trouble), kind: .error, duration: 4)
                     return false
                 }
@@ -882,7 +898,7 @@ final class NoteBoardView: NSView {
                 guard let self, let pane = self.pane else { return }
                 pane.enclosingCanvasWindow?.pressedInside()
                 self.morphNext = (r.key, Date().addingTimeInterval(2))
-                guard pane.chooseForPerson(task: r.key, number: n) else { return }
+                guard pane.chooseForPerson(task: r.task, number: n, occurrence: r.occurrence) else { return }
                 // Answered, the task folds back to its row a moment later:
                 // the question is done, and an open card with the options
                 // left under the choice hid the tasks below it (17.12).
@@ -1170,7 +1186,7 @@ enum BoardLabel {
 }
 
 /// Anything pressed on the board: hover, press, the hand, one action.
-class BoardButton: NSView, NSViewToolTipOwner {
+class BoardButton: NSView {
     var action: (() -> Void)?
     var paint: ((BoardButton, NSRect) -> Void)?
     private(set) var hovered = false {
@@ -1274,16 +1290,12 @@ class BoardButton: NSView, NSViewToolTipOwner {
 
     override func draw(_ dirtyRect: NSRect) { paint?(self, bounds) }
 
-    /// Tooltips of parts of the button. AppKit does not keep a tooltip's
-    /// owner alive: a string made on the spot was gone by the time the
-    /// pointer rested there, and Qeepl crashed (14.12). The button owns them
-    /// and keeps the words; its tooltips go with it.
-    private var tips: [NSView.ToolTipTag: String] = [:]
-    func addTip(_ words: String, in rect: NSRect) {
-        tips[addToolTip(rect, owner: self, userData: nil)] = words
+    /// Words over parts of the button, Qeepl's own (26.12, `HoverTip`; the
+    /// button keeps them, so nothing freed is asked, as AppKit's tooltip
+    /// owner was on 14.12).
+    func addTip(_ words: String, in rect: NSRect, after delay: TimeInterval = 0) {
+        addHoverTip(words, in: rect, after: delay)
     }
-    @objc func view(_ view: NSView, stringForToolTip tag: NSView.ToolTipTag, point: NSPoint,
-                    userData data: UnsafeMutableRawPointer?) -> String { tips[tag] ?? "" }
 }
 
 /// The title and the tabs under it. The tabs are words, not plates, so they
@@ -1303,6 +1315,10 @@ final class BoardHeader: NSView {
     /// What each tab's words take: when they do not all fit in equal tabs,
     /// a tab gets room by its words ("For the agent" beside an agent's tab).
     private var naturals: [CGFloat] = []
+    /// A tab's words come up under the pointer only when its tab cuts them
+    /// short: a tip that repeats the words on the tab only gets in the way
+    /// (26.12).
+    private var labels: [String] = []
 
     override var isFlipped: Bool { true }
 
@@ -1313,6 +1329,7 @@ final class BoardHeader: NSView {
         tabs = list.map(\.0)
         line.color = look.ink
         needsDisplay = true
+        labels = list.map(\.1)
         naturals = list.map { _, label, count in
             ceil(NSAttributedString(string: label + (count.map { "  \($0)" } ?? ""),
                                     attributes: [.font: NSFont.systemFont(ofSize: 17, weight: .semibold)]).size().width) + 24
@@ -1320,7 +1337,7 @@ final class BoardHeader: NSView {
         buttons = list.map { item in
             let (tab, label, count) = item
             let b = BoardButton(frame: .zero)
-            b.toolTip = label
+            b.setAccessibilityLabel(label)
             b.action = { [weak self] in self?.onTab?(tab) }
             b.paint = { b, rect in
                 let on = tab == current
@@ -1381,6 +1398,7 @@ final class BoardHeader: NSView {
         for (i, b) in buttons.enumerated() {
             let w = fits || total <= 0 || i >= naturals.count ? equal : room * naturals[i] / total
             b.frame = NSRect(x: x, y: Self.top, width: w, height: 44)
+            b.setHoverTip(i < naturals.count && i < labels.count && w + 0.5 < naturals[i] ? labels[i] : nil)
             x += w
         }
         placeLine()
@@ -1407,7 +1425,7 @@ final class BoardUnderline: NSView {
 
 /// One task: a glass card with its row, and its thread under it once open.
 final class BoardCard: NSView, BoardWithLink {
-    var linkToCopy: URL? { LinkCard.first(in: row.key) }
+    var linkToCopy: URL? { LinkCard.first(in: row.task) }
     var onToggle: (() -> Void)?
     /// The cross the task's circle turns into was clicked.
     var onClose: (() -> Void)?
@@ -1456,21 +1474,21 @@ final class BoardCard: NSView, BoardWithLink {
         }
         line.addTip(row.state == .failed && !flat ? L("Not done. Click to close the task")
                         : L("%@. Click to delete the task", Self.stateWords(row)),
-                    in: circle.frame.insetBy(dx: -6, dy: -6))
+                    in: circle.frame.insetBy(dx: -6, dy: -6), after: HoverTip.pause)
         if Self.showsDots(row) {
             let right = width - 14 - (row.estimate == nil ? 0 : 72 + 8)
             let w = Self.dotsWidth(row, look: look)
             let r = NSRect(x: right - w, y: (Self.rowHeight - 28) / 2, width: w, height: 28)
-            line.addTip(Self.dotsWords(row), in: r.insetBy(dx: -4, dy: -4))
+            line.addTip(Self.dotsWords(row), in: r.insetBy(dx: -4, dy: -4), after: HoverTip.pause)
         }
         // A name cut with "…" is whole in a tooltip; opening the task does
         // not give it more room.
         let words = titleRect(width: width)
-        if titleWidth > words.width { line.addTip(row.key, in: words) }
+        if titleWidth > words.width { line.addTip(row.task, in: words) }
     }
 
     private static let titleFont = NSFont.systemFont(ofSize: 17)
-    private var titleWidth: CGFloat { ceil(NSAttributedString(string: row.key, attributes: [.font: Self.titleFont]).size().width) }
+    private var titleWidth: CGFloat { ceil(NSAttributedString(string: row.task, attributes: [.font: Self.titleFont]).size().width) }
 
     /// The room for the task's name: from the circle (and the day, on Done)
     /// to the pills.
@@ -1615,7 +1633,7 @@ final class BoardCard: NSView, BoardWithLink {
         let style = NSMutableParagraphStyle()
         style.lineBreakMode = .byTruncatingTail
         let ink = row.state == .done || row.state == .later ? look.dim : look.ink
-        let s = NSAttributedString(string: row.key, attributes: [.font: Self.titleFont, .foregroundColor: ink, .paragraphStyle: style])
+        let s = NSAttributedString(string: row.task, attributes: [.font: Self.titleFont, .foregroundColor: ink, .paragraphStyle: style])
         let h = s.size().height
         s.draw(with: NSRect(x: room.minX, y: (rect.height - h) / 2, width: room.width, height: h),
                options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
@@ -1847,7 +1865,7 @@ final class BoardThread: NSView {
         addSubview(reply)
         // Send is always there: a quiet circle while the line is empty,
         // filled with the theme's primary once there is something to send.
-        send.toolTip = L("Send")
+        send.setHoverTip(L("Send"), after: HoverTip.pause)
         send.action = { [weak self] in self?.sendNow() }
         send.paint = { [weak self] b, rect in
             let ready = self?.hasWords == true
@@ -2594,7 +2612,7 @@ struct BoardAgentEntry: Equatable {
         for cut in cuts.sorted(by: >) where cut > r.length {
             var candidate = rest.substring(to: cut)
             while let last = candidate.last, ").,:;`".contains(last) { candidate.removeLast() }
-            if FileManager.default.fileExists(atPath: (candidate as NSString).expandingTildeInPath) {
+            if NotePaths.exists((candidate as NSString).expandingTildeInPath).exists {
                 return NSRange(location: r.location, length: (candidate as NSString).length)
             }
         }
@@ -2604,8 +2622,8 @@ struct BoardAgentEntry: Equatable {
     static func kind(ofPath path: String) -> Kind {
         let full = (path as NSString).expandingTildeInPath
         if full.hasSuffix(".log") || full.contains("/Logs/") { return .log }
-        var dir: ObjCBool = false
-        if FileManager.default.fileExists(atPath: full, isDirectory: &dir) { return dir.boolValue ? .folder : .file }
+        let found = NotePaths.exists(full)
+        if found.exists { return found.folder ? .folder : .file }
         return (full as NSString).pathExtension.isEmpty ? .folder : .file
     }
 
@@ -2868,7 +2886,8 @@ final class BoardNotesCard: NSView {
         }
         if let links = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) {
             for m in links.matches(in: words.string, range: all) {
-                guard let url = m.url, url.scheme != "file" else { continue }
+                // Web pages and mail only (26.12): any other is words.
+                guard let url = OpenLink.markdown(m.url) else { continue }
                 words.addAttributes([.link: url, .foregroundColor: look.secondary,
                                      .underlineStyle: NSUnderlineStyle.single.rawValue], range: m.range)
             }

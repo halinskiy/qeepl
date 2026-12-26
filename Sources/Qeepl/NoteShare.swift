@@ -1,4 +1,5 @@
 import AppKit
+import Security
 
 /// Shared notes (0.4.97): right-click a note > Share Note puts it on
 /// notes.example.workers.dev as one readable sheet (another app's share
@@ -21,20 +22,44 @@ final class NoteShare {
     private static let defaultsKey = "notes.shares"
 
     /// Who may write the pages: only the owner's own Macs. The key lives in
-    /// this Mac's settings (`defaults write com.empq.qeepl notes.shareKey …`),
-    /// never in the app. Until 0.4.150 build-app.sh stamped it into every
-    /// public build, so anyone with Qeepl could rewrite or delete my
-    /// shared notes (0.4.151). Without it Share Note is not offered.
+    /// this Mac's Keychain (26.12), never in the app. Until 0.4.150
+    /// build-app.sh stamped it into every public build, so anyone with
+    /// Qeepl could rewrite or delete my shared notes (0.4.151); until 26.12
+    /// it stood in the settings, which any process of the user reads. One
+    /// set with `defaults write com.empq.qeepl notes.shareKey …` (by hand, a
+    /// key rotation) moves into the Keychain at the next read and leaves the
+    /// settings. Without a key Share Note is not offered.
     var writeKey: String? {
         get {
             if let overrideKey { return overrideKey.isEmpty ? nil : overrideKey }
-            let key = UserDefaults.standard.string(forKey: Self.keyDefaults) ?? ""
+            guard let keyStore else {
+                let key = UserDefaults.standard.string(forKey: Self.keyDefaults) ?? ""
+                return key.isEmpty ? nil : key
+            }
+            if let typed = UserDefaults.standard.string(forKey: Self.keyDefaults) {
+                // Gone from the settings only once the Keychain holds it.
+                guard keyStore.write(typed.isEmpty ? nil : typed) else { return typed.isEmpty ? nil : typed }
+                UserDefaults.standard.removeObject(forKey: Self.keyDefaults)
+                Log.info("share", "the share key moved from the settings into the Keychain")
+            }
+            let key = keyStore.read() ?? ""
             return key.isEmpty ? nil : key
         }
         set { overrideKey = newValue ?? "" }
     }
     private var overrideKey: String?
     static let keyDefaults = "notes.shareKey"
+    /// The Keychain in the app; memory in tests; nil (the settings, as
+    /// before) in a test copy, which keeps its own settings.
+    var keyStore: ShareKeyStore? = NoteShare.defaultKeyStore()
+
+    static func defaultKeyStore() -> ShareKeyStore? { KeychainShareKeyStore.forApp() }
+
+    /// A key Connect Cloudflare made: kept where `writeKey` reads it.
+    func saveKey(_ key: String) {
+        if let keyStore, keyStore.write(key) { return }
+        UserDefaults.standard.set(key, forKey: Self.keyDefaults)
+    }
 
     /// A second instance for tests (the app uses `shared`).
     static func makeForTesting() -> NoteShare { NoteShare() }
@@ -411,5 +436,130 @@ final class NoteShare {
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: "=", with: "")
+    }
+}
+
+/// Where a secret is kept (26.12): the share key, the bot's owner, the map's write key.
+protocol ShareKeyStore: AnyObject {
+    func read() -> String?
+    /// Nil deletes it; false when it could not be kept.
+    func write(_ key: String?) -> Bool
+}
+
+extension ShareKeyStore {
+    /// The value, after one move from the settings where an older Qeepl kept
+    /// it (26.12): the settings count only while this store holds none, and
+    /// lose it once the store has it. A value written there later is
+    /// dropped: any process of the user can write the settings.
+    func readMoving(_ key: String, area: String, _ value: (Any) -> String?) -> String? {
+        if let left = UserDefaults.standard.object(forKey: key) {
+            let held = read()
+            // The Keychain could not be read: the settings' copy for now,
+            // moved at a read that works.
+            if (self as? KeychainShareKeyStore)?.unreadable == true { return value(left) }
+            if held == nil, let v = value(left) {
+                // Gone from the settings only once the store holds it.
+                guard write(v) else { return v }
+                Log.info(area, "\(key) moved from the settings into the Keychain")
+            } else {
+                Log.warn(area, "\(key) in the settings was ignored: the Keychain keeps it")
+            }
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        return read()
+    }
+}
+
+final class MemoryShareKeyStore: ShareKeyStore {
+    var key: String?
+    func read() -> String? { key }
+    func write(_ key: String?) -> Bool { self.key = key; return true }
+}
+
+/// A generic password of this Mac's Keychain, read once and then kept in memory.
+final class KeychainShareKeyStore: ShareKeyStore {
+    static let service = "com.empq.qeepl.share"
+    static let account = "write-key"
+    let service: String, account: String
+    /// What it keeps and where the log says so.
+    let what: String, area: String
+    private var cached: String??
+    /// A read that failed for another reason than "not there" (the Keychain
+    /// locked, its prompt dismissed) is no "no key": it was kept as one until
+    /// Qeepl restarted, and shared notes stopped without a word (26.12
+    /// re-review). Asked again after this long, not at every read: Settings
+    /// reads it every 2 s, and a locked Keychain can ask the person each time.
+    static let retryAfter: TimeInterval = 30
+    private var failedAt: Date?
+    /// The last read failed (not "not there"): what it keeps is unknown, so
+    /// nobody makes a new one in its place.
+    var unreadable: Bool { cached == nil && failedAt != nil }
+    /// The Keychain's calls; tests put their own (they never touch the Keychain).
+    var copyMatching: (CFDictionary, UnsafeMutablePointer<CFTypeRef?>?) -> OSStatus = SecItemCopyMatching
+    var now: () -> Date = Date.init
+
+    init(service: String = KeychainShareKeyStore.service, account: String = KeychainShareKeyStore.account,
+         what: String = "the share key", area: String = "share") {
+        self.service = service
+        self.account = account
+        self.what = what
+        self.area = area
+    }
+
+    /// The Keychain in the app; memory in tests; nil (the settings, as
+    /// before) in a test copy, which keeps its own settings.
+    static func forApp(service: String = KeychainShareKeyStore.service, account: String = KeychainShareKeyStore.account,
+                       what: String = "the share key", area: String = "share") -> ShareKeyStore? {
+        if NSClassFromString("XCTestCase") != nil { return MemoryShareKeyStore() }
+        if ProcessInfo.processInfo.environment["QEEPL_SUPPORT_DIR"] != nil { return nil }
+        return KeychainShareKeyStore(service: service, account: account, what: what, area: area)
+    }
+
+    private var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: account]
+    }
+
+    func read() -> String? {
+        if let cached { return cached }
+        if let failedAt, now().timeIntervalSince(failedAt) < Self.retryAfter { return nil }
+        var q = query
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        // A second try never puts the Keychain's question on screen again:
+        // the person answered it once (or the Keychain is locked), and a
+        // prompt every 30 s while Settings is open would be worse than
+        // sharing waiting for the next launch.
+        if failedAt != nil { q[kSecUseAuthenticationUI as String] = kSecUseAuthenticationUISkip }
+        var out: CFTypeRef?
+        let status = copyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            failedAt = now()
+            Log.warn(area, "\(what) could not be read from the Keychain (\(status)): asked again in \(Int(Self.retryAfter)) s")
+            return nil
+        }
+        failedAt = nil
+        let key = status == errSecSuccess ? (out as? Data).flatMap { String(data: $0, encoding: .utf8) } : nil
+        cached = .some(key)
+        return key
+    }
+
+    func write(_ key: String?) -> Bool {
+        let gone = SecItemDelete(query as CFDictionary)
+        guard gone == errSecSuccess || gone == errSecItemNotFound else {
+            Log.warn(area, "\(what) could not be replaced in the Keychain (\(gone))")
+            return false
+        }
+        cached = .some(nil)
+        failedAt = nil
+        guard let key, !key.isEmpty else { return true }
+        var add = query
+        add[kSecValueData as String] = Data(key.utf8)
+        let status = SecItemAdd(add as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            Log.warn(area, "\(what) could not be kept in the Keychain (\(status))")
+            return false
+        }
+        cached = .some(key)
+        return true
     }
 }
